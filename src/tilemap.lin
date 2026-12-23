@@ -1,0 +1,244 @@
+//! Renderer-agnostic orthogonal tilemap queries, collision checks, coordinate conversion, and viewport culling.
+
+import core.math
+
+const MAX_EXACT_SAFE_COORD: F64 = 4503599627370495.0
+
+/// Parsed orthogonal tilemap supporting tile lookup, collision checks, object lookup,
+/// world/tile coordinate conversion, and renderer-agnostic viewport culling.
+pub struct TileMap {
+	pub width: I64
+	pub height: I64
+	pub tileWidth: I64
+	pub tileHeight: I64
+	pub backgroundColor: String
+	tileLayers: List[TileLayer]
+	tileLayerIndex: Map[String, I64]
+	solidLayerIndices: List[I64]
+	solidGids: Map[I64, Bool]
+	objects: List[MapObject]
+	objectsByName: Map[String, List[I64]]
+	tilesets: List[TilesetRef]
+	properties: Map[String, PropertyValue]
+}
+
+@NoGC
+fun SafeFloorToI64(v: F64) -> I64 {
+	if math.IsNaN(v) { return 0 }
+	if v <= -MAX_EXACT_SAFE_COORD { return -4503599627370495 }
+	if v >= MAX_EXACT_SAFE_COORD { return 4503599627370495 }
+	math.Floor(v) as I64
+}
+
+@NoGC
+fun SafeCeilToI64(v: F64) -> I64 {
+	if math.IsNaN(v) { return 0 }
+	if v <= -MAX_EXACT_SAFE_COORD { return -4503599627370495 }
+	if v >= MAX_EXACT_SAFE_COORD { return 4503599627370495 }
+	math.Ceil(v) as I64
+}
+
+def TileMap {
+	/// Parses an orthogonal Tiled JSON document using `TilemapLimits.Default()`.
+	pub fun Parse(src: String) -> TileMap ! TilemapError {
+		ParseTileMapJson(src, TilemapLimits.Default())
+	}
+
+	/// Parses an orthogonal Tiled JSON document enforcing custom safety `limits`.
+	pub fun ParseWithLimits(src: String, limits: TilemapLimits) -> TileMap ! TilemapError {
+		ParseTileMapJson(src, limits)
+	}
+
+	/// Returns the number of parsed tile layers.
+	@NoGC
+	pub fun LayerCount(self) -> I64 {
+		self.tileLayers.Len()
+	}
+
+	/// Returns the number of parsed objects across all object groups.
+	@NoGC
+	pub fun ObjectCount(self) -> I64 {
+		self.objects.Len()
+	}
+
+	/// Returns a read-only view of all parsed tilesets.
+	@NoGC
+	pub fun Tilesets(self) -> Slice[TilesetRef] {
+		self.tilesets.AsSlice()
+	}
+
+	/// Returns a read-only view of map-level custom properties.
+	@NoGC
+	pub fun Property(self, key: String) -> ?PropertyValue {
+		self.properties.Get(key)
+	}
+
+	/// Returns the tile layer index for `layer`, or `.None` when not found.
+	pub fun LayerIndex(self, layer: String) -> ?I64 {
+		self.tileLayerIndex.Get(layer)
+	}
+
+	/// Returns the tile layer at `index`, or `.None` when out of bounds.
+	@NoGC
+	pub fun LayerAt(self, index: I64) -> ?TileLayer {
+		if index < 0 || index >= self.tileLayers.Len() { return .None }
+		.Some(self.tileLayers[index])
+	}
+
+	/// Returns the raw GID (including flip flags) at `(tx, ty)` on the named `layer`.
+	///
+	/// Returns `0` when the layer does not exist, the coordinate is out of bounds, or the cell is empty.
+	pub fun TileAt(self, layer: String, tx: I64, ty: I64) -> I64 {
+		if tx < 0 || ty < 0 || tx >= self.width || ty >= self.height { return 0 }
+		match self.tileLayerIndex.Get(layer) {
+			.Some(idx) => self.tileLayers[idx].data[ty * self.width + tx]
+			.None => 0
+		}
+	}
+
+	/// Returns the raw GID at `(tx, ty)` using a pre-resolved layer index (`0` if out of bounds).
+	@NoGC
+	pub fun TileAtIndex(self, layerIdx: I64, tx: I64, ty: I64) -> I64 {
+		if tx < 0 || ty < 0 || tx >= self.width || ty >= self.height { return 0 }
+		if layerIdx < 0 || layerIdx >= self.tileLayers.Len() { return 0 }
+		self.tileLayers[layerIdx].data[ty * self.width + tx]
+	}
+
+	/// Returns `true` if `(tx, ty)` is marked solid by any collision layer or solid tileset GID.
+	///
+	/// A layer is treated as a collision layer if its name (ASCII case-insensitive) is
+	/// `"collision"`, `"solid"`, or `"walls"`, or if it carries a boolean property
+	/// `solid = true` or `collidable = true`.
+	/// Out-of-bounds coordinates return `false`.
+	pub fun IsSolid(self, tx: I64, ty: I64) -> Bool {
+		if tx < 0 || ty < 0 || tx >= self.width || ty >= self.height { return false }
+		let cell = ty * self.width + tx
+		var i = 0
+		for i < self.solidLayerIndices.Len() {
+			let lIdx = self.solidLayerIndices[i]
+			if self.tileLayers[lIdx].data[cell] != 0 { return true }
+			i += 1
+		}
+		if self.solidGids.Len() > 0 {
+			i = 0
+			for i < self.tileLayers.Len() {
+				let gid = StripGidFlags(self.tileLayers[i].data[cell])
+				if gid != 0 && self.solidGids.Has(gid) { return true }
+				i += 1
+			}
+		}
+		false
+	}
+
+	/// Returns a zero-copy read-only slice of all objects from all object layers.
+	@NoGC
+	pub fun Objects(self) -> Slice[MapObject] {
+		self.objects.AsSlice()
+	}
+
+	/// Returns all objects whose `name` exactly matches `name` (in layer/document order).
+	pub fun ObjectsNamed(self, name: String) -> List[MapObject] {
+		var out: List[MapObject] = []
+		_ = self.ObjectsNamedInto(name, var out)
+		out
+	}
+
+	/// Appends all objects matching `name` into caller-provided `dst` and returns the count appended.
+	pub fun ObjectsNamedInto(self, name: String, var dst: List[MapObject]) -> I64 {
+		match self.objectsByName.Get(name) {
+			.Some(indices) => {
+				var i = 0
+				for i < indices.Len() {
+					dst.Push(self.objects[indices[i]])
+					i += 1
+				}
+				indices.Len()
+			}
+			.None => 0
+		}
+	}
+
+	/// Converts world-space coordinates `(wx, wy)` to integer tile coordinates using floor division.
+	@NoGC
+	pub fun WorldToTile(self, wx: F64, wy: F64) -> TileCoord {
+		let tw = self.tileWidth as F64
+		let th = self.tileHeight as F64
+		TileCoord{ tx: SafeFloorToI64(wx / tw); ty: SafeFloorToI64(wy / th) }
+	}
+
+	/// Converts integer tile coordinates `(tx, ty)` to world-space top-left pixel coordinates.
+	@NoGC
+	pub fun TileToWorld(self, tx: I64, ty: I64) -> WorldPos {
+		WorldPos{
+			x: tx as F64 * self.tileWidth as F64
+			y: ty as F64 * self.tileHeight as F64
+		}
+	}
+
+	/// Computes the clamped half-open tile range `[minTx, maxTx) x [minTy, maxTy)` intersecting
+	/// the axis-aligned viewport `(camX, camY, viewW, viewH)`.
+	///
+	/// Non-positive viewport dimensions, non-finite inputs, or completely off-map viewports
+	/// return an empty rectangle `TileRect{ minTx: 0; minTy: 0; maxTx: 0; maxTy: 0 }`.
+	@NoGC
+	pub fun VisibleRange(self, camX: F64, camY: F64, viewW: F64, viewH: F64) -> TileRect {
+		if viewW <= 0.0 || viewH <= 0.0 {
+			return TileRect{
+				minTx: 0
+				minTy: 0
+				maxTx: 0
+				maxTy: 0
+			}
+		}
+		if !math.IsFinite(camX) || !math.IsFinite(camY) || !math.IsFinite(viewW) || !math.IsFinite(viewH) {
+			return TileRect{
+				minTx: 0
+				minTy: 0
+				maxTx: 0
+				maxTy: 0
+			}
+		}
+		let right = camX + viewW
+		let bottom = camY + viewH
+		if !math.IsFinite(right) || !math.IsFinite(bottom) {
+			return TileRect{
+				minTx: 0
+				minTy: 0
+				maxTx: 0
+				maxTy: 0
+			}
+		}
+		let tw = self.tileWidth as F64
+		let th = self.tileHeight as F64
+		var minTx = SafeFloorToI64(camX / tw)
+		var minTy = SafeFloorToI64(camY / th)
+		var maxTx = SafeCeilToI64(right / tw)
+		var maxTy = SafeCeilToI64(bottom / th)
+		if minTx < 0 {
+			minTx = 0
+		}
+		if minTy < 0 {
+			minTy = 0
+		}
+		if maxTx > self.width {
+			maxTx = self.width
+		}
+		if maxTy > self.height {
+			maxTy = self.height
+		}
+		if minTx >= maxTx || minTy >= maxTy {
+			return TileRect{
+				minTx: 0
+				minTy: 0
+				maxTx: 0
+				maxTy: 0
+			}
+		}
+		TileRect{
+			minTx: minTx
+			minTy: minTy
+			maxTx: maxTx
+			maxTy: maxTy
+		}
+	}
+}

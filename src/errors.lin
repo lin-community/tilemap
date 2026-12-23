@@ -1,0 +1,62 @@
+//! Structured error types for `tilemap`.
+
+/// Classification of tilemap parsing and validation errors.
+pub enum TilemapErrorKind {
+	/// Input bytes could not be parsed as strict RFC 8259 JSON (including duplicate keys or excessive depth).
+	BadJson
+	/// Input JSON parsed cleanly, but violated orthogonal tilemap structure or invariants.
+	BadMap
+	/// Input size, map dimensions, total tile count, layer count, or object count exceeded `TilemapLimits`.
+	LimitExceeded
+}
+
+def TilemapErrorKind: ToString {
+	/// Returns the canonical lowercase name of this error kind.
+	pub fun ToString(self) -> String {
+		match self {
+			.BadJson => "bad json"
+			.BadMap => "bad map"
+			.LimitExceeded => "limit exceeded"
+		}
+	}
+}
+
+/// Structured error carrying a machine-matchable `kind` and human-readable `message`.
+pub struct TilemapError {
+	pub kind: TilemapErrorKind
+	pub message: String
+}
+
+def TilemapError {
+	/// Creates a new error with `kind` and `message`.
+	@NoGC
+	pub fun New(kind: TilemapErrorKind, message: String) -> TilemapError {
+		TilemapError{ kind: kind; message: message }
+	}
+
+	/// Creates a `.BadJson` error.
+	@NoGC
+	pub fun BadJson(message: String) -> TilemapError {
+		TilemapError{ kind: .BadJson; message: message }
+	}
+
+	/// Creates a `.BadMap` error.
+	@NoGC
+	pub fun BadMap(message: String) -> TilemapError {
+		TilemapError{ kind: .BadMap; message: message }
+	}
+
+	/// Creates a `.LimitExceeded` error.
+	@NoGC
+	pub fun LimitExceeded(message: String) -> TilemapError {
+		TilemapError{ kind: .LimitExceeded; message: message }
+	}
+}
+
+def TilemapError: ToString {
+	/// Formats this error as `message`, or as the kind name when `message` is empty.
+	pub fun ToString(self) -> String {
+		if self.message.Len() == 0 { return self.kind.ToString() }
+		self.message
+	}
+}

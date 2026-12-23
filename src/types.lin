@@ -1,0 +1,158 @@
+//! Core data types, safety limits, and GID flag helpers for `tilemap`.
+
+/// Bit mask stripping Tiled's horizontal/vertical/diagonal flip flags from a 32-bit GID.
+pub const GID_MASK: I64 = 0x1FFFFFFF
+/// Tiled flip-horizontally flag bit (bit 31).
+pub const GID_FLIP_H: I64 = 0x80000000
+/// Tiled flip-vertically flag bit (bit 30).
+pub const GID_FLIP_V: I64 = 0x40000000
+/// Tiled flip-diagonally (anti-diagonal transpose) flag bit (bit 29).
+pub const GID_FLIP_D: I64 = 0x20000000
+/// Maximum valid unsigned 32-bit GID value accepted by the parser.
+pub const GID_MAX_U32: I64 = 0xFFFFFFFF
+
+/// Pre-allocation safety limits enforced before allocating tile buffers or appending objects.
+pub struct TilemapLimits {
+	pub maxWidth: I64 = 4096
+	pub maxHeight: I64 = 4096
+	pub maxLayers: I64 = 64
+	pub maxObjects: I64 = 65536
+	pub maxTiles: I64 = 16777216
+	pub maxInputBytes: I64 = 33554432
+	pub maxJsonDepth: I64 = 128
+}
+
+def TilemapLimits {
+	/// Returns the default `TilemapLimits`.
+	pub fun Default() -> TilemapLimits {
+		TilemapLimits{}
+	}
+}
+
+/// Half-open tile rectangle `[minTx, maxTx) x [minTy, maxTy)` produced by viewport culling.
+///
+/// An empty range has `minTx >= maxTx` or `minTy >= maxTy` (normalized to all zeros).
+pub struct TileRect {
+	pub minTx: I64
+	pub minTy: I64
+	pub maxTx: I64
+	pub maxTy: I64
+}
+
+def TileRect {
+	/// Returns `true` when this rectangle contains zero tiles.
+	@NoGC
+	pub fun IsEmpty(self) -> Bool {
+		self.minTx >= self.maxTx || self.minTy >= self.maxTy
+	}
+
+	/// Returns the number of tile columns covered (`0` when empty).
+	@NoGC
+	pub fun Width(self) -> I64 {
+		if self.IsEmpty() { return 0 }
+		self.maxTx - self.minTx
+	}
+
+	/// Returns the number of tile rows covered (`0` when empty).
+	@NoGC
+	pub fun Height(self) -> I64 {
+		if self.IsEmpty() { return 0 }
+		self.maxTy - self.minTy
+	}
+}
+
+/// Integer tile coordinate.
+pub struct TileCoord {
+	pub tx: I64
+	pub ty: I64
+}
+
+/// Continuous world-space coordinate (top-left corner of a tile).
+pub struct WorldPos {
+	pub x: F64
+	pub y: F64
+}
+
+/// Typed custom property value attached to a map, layer, object, or tileset tile.
+pub enum PropertyValue {
+	BoolVal(Bool)
+	IntVal(I64)
+	FloatVal(F64)
+	StrVal(String)
+}
+
+/// Parsed Tiled tile layer stored as a flat row-major `List[I64]` of raw GIDs.
+pub struct TileLayer {
+	pub name: String
+	pub width: I64
+	pub height: I64
+	pub visible: Bool
+	pub opacity: F64
+	pub offsetX: I64
+	pub offsetY: I64
+	pub isSolid: Bool
+	pub data: List[I64]
+	pub properties: Map[String, PropertyValue]
+}
+
+def TileLayer {
+	/// Returns the raw GID at `(tx, ty)`, or `0` when out of bounds.
+	@NoGC
+	pub fun TileAt(self, tx: I64, ty: I64) -> I64 {
+		if tx < 0 || ty < 0 || tx >= self.width || ty >= self.height { return 0 }
+		self.data[ty * self.width + tx]
+	}
+}
+
+/// Parsed Tiled object from an `"objectgroup"` layer.
+pub struct MapObject {
+	pub id: I64
+	pub name: String
+	pub className: String
+	pub layerName: String
+	pub x: F64
+	pub y: F64
+	pub width: F64
+	pub height: F64
+	pub rotation: F64
+	pub gid: I64
+	pub visible: Bool
+	pub isPoint: Bool
+	pub isEllipse: Bool
+	pub properties: Map[String, PropertyValue]
+}
+
+/// Metadata summary for a referenced Tiled tileset.
+pub struct TilesetRef {
+	pub firstGid: I64
+	pub name: String
+	pub source: String
+	pub tileWidth: I64
+	pub tileHeight: I64
+	pub tileCount: I64
+	pub columns: I64
+}
+
+/// Strips Tiled's horizontal/vertical/diagonal flip flag bits from a raw GID.
+@NoGC
+pub fun StripGidFlags(rawGid: I64) -> I64 {
+	rawGid & GID_MASK
+}
+
+/// Returns `true` if `rawGid` has the horizontal flip flag set.
+@NoGC
+pub fun IsFlippedH(rawGid: I64) -> Bool {
+	rawGid & GID_FLIP_H != 0
+}
+
+/// Returns `true` if `rawGid` has the vertical flip flag set.
+@NoGC
+pub fun IsFlippedV(rawGid: I64) -> Bool {
+	rawGid & GID_FLIP_V != 0
+}
+
+/// Returns `true` if `rawGid` has the diagonal flip flag set.
+@NoGC
+pub fun IsFlippedD(rawGid: I64) -> Bool {
+	rawGid & GID_FLIP_D != 0
+}

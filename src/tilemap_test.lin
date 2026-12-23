@@ -1,0 +1,625 @@
+@file:When(BuildTarget.IS_TEST)
+
+import core.math
+import std.testing
+
+fun BuildSyntheticMapJson(w: I64, h: I64, numObjects: I64) -> String {
+	let sb = StringBuilder.WithCapacity(w * h * 8 + numObjects * 128 + 1024)
+	sb.Append("{\"orientation\":\"orthogonal\",\"width\":")
+	sb.AppendI64(w)
+	sb.Append(",\"height\":")
+	sb.AppendI64(h)
+	sb.Append(",\"tilewidth\":16,\"tileheight\":16,\"layers\":[")
+	// Layer 0: ground
+	sb.Append("{\"type\":\"tilelayer\",\"name\":\"ground\",\"width\":")
+	sb.AppendI64(w)
+	sb.Append(",\"height\":")
+	sb.AppendI64(h)
+	sb.Append(",\"data\":[")
+	let total = w * h
+	var i: I64 = 0
+	for i < total {
+		if i > 0 {
+			sb.AppendByte(b',')
+		}
+		sb.AppendI64(i % 16 + 1)
+		i += 1
+	}
+	sb.Append("]},")
+	// Layer 1: collision border
+	sb.Append("{\"type\":\"tilelayer\",\"name\":\"collision\",\"visible\":false,\"width\":")
+	sb.AppendI64(w)
+	sb.Append(",\"height\":")
+	sb.AppendI64(h)
+	sb.Append(",\"data\":[")
+	var y: I64 = 0
+	var first = true
+	for y < h {
+		var x: I64 = 0
+		for x < w {
+			if !first {
+				sb.AppendByte(b',')
+			}
+			first = false
+			if x == 0 || y == 0 || x == w - 1 || y == h - 1 {
+				sb.AppendByte(b'1')
+			} else {
+				sb.AppendByte(b'0')
+			}
+			x += 1
+		}
+		y += 1
+	}
+	sb.Append("]},")
+	// Layer 2: objects
+	sb.Append("{\"type\":\"objectgroup\",\"name\":\"entities\",\"objects\":[")
+	i = 0
+	for i < numObjects {
+		if i > 0 {
+			sb.AppendByte(b',')
+		}
+		let kind = if i % 8 == 0 {
+			"spawn"
+		} else if i % 4 == 0 {
+			"chest"
+		} else {
+			"coin"
+		}
+		sb.Append("{\"id\":")
+		sb.AppendI64(i + 1)
+		sb.Append(",\"name\":\"")
+		sb.Append(kind)
+		sb.Append("\",\"type\":\"entity\",\"x\":")
+		sb.AppendI64(i % w * 16)
+		sb.Append(",\"y\":")
+		sb.AppendI64(i / w * 16)
+		sb.Append(",\"width\":16,\"height\":16}")
+		i += 1
+	}
+	sb.Append("]}]}")
+	sb.Build()
+}
+
+fun ExpectErrKind(t: ^testing.Test, res: TileMap ! TilemapError, expected: TilemapErrorKind, label: String) {
+	match res {
+		.Ok(_) => {
+			t.Fail(label + ": expected error " + expected.ToString() + ", got Ok")
+		}
+		.Err(e) => {
+			t.Equal(e.kind.ToString(), expected.ToString())
+		}
+	}
+}
+
+fun MustParse(t: ^testing.Test, src: String) -> TileMap {
+	match TileMap.Parse(src) {
+		.Ok(m) => m
+		.Err(e) => {
+			t.Fail("unexpected parse error: " + e.ToString())
+			panic "parse failed"
+		}
+	}
+}
+
+fun SampleMapJson() -> String {
+	let sb = StringBuilder.WithCapacity(2048)
+	sb.Append("{")
+	sb.Append("\"orientation\":\"orthogonal\",")
+	sb.Append("\"width\":4,\"height\":3,")
+	sb.Append("\"tilewidth\":16,\"tileheight\":32,")
+	sb.Append("\"backgroundcolor\":\"#0f172a\",")
+	sb.Append("\"properties\":[{\"name\":\"author\",\"type\":\"string\",\"value\":\"demo\"},{\"name\":\"gravity\",\"type\":\"float\",\"value\":9.5}],")
+	sb.Append("\"tilesets\":[{\"firstgid\":1,\"name\":\"world\",\"tilewidth\":16,\"tileheight\":32,\"tilecount\":16,\"columns\":4,")
+	sb.Append("\"tiles\":[{\"id\":5,\"properties\":[{\"name\":\"solid\",\"type\":\"bool\",\"value\":true}]}]}],")
+	sb.Append("\"layers\":[")
+	sb.Append("{\"type\":\"tilelayer\",\"name\":\"ground\",\"width\":4,\"height\":3,\"opacity\":0.85,\"visible\":true,\"data\":[1,2,2147483651,4,5,6,7,8,9,10,11,12]},")
+	sb.Append("{\"type\":\"tilelayer\",\"name\":\"Collision\",\"width\":4,\"height\":3,\"visible\":false,\"data\":[1,0,0,1,0,0,0,0,1,1,0,1]},")
+	sb.Append("{\"type\":\"objectgroup\",\"name\":\"spawns\",\"objects\":[")
+	sb.Append("{\"id\":10,\"name\":\"player\",\"class\":\"Hero\",\"x\":32.5,\"y\":64.0,\"width\":16,\"height\":32,\"point\":true,\"properties\":[{\"name\":\"hp\",\"type\":\"int\",\"value\":100}]},")
+	sb.Append("{\"id\":11,\"name\":\"coin\",\"type\":\"Pickup\",\"x\":16,\"y\":16,\"width\":12,\"height\":12,\"ellipse\":true},")
+	sb.Append("{\"id\":12,\"name\":\"coin\",\"type\":\"Pickup\",\"x\":48,\"y\":32,\"width\":12,\"height\":12,\"gid\":2}")
+	sb.Append("]}]}")
+	sb.Build()
+}
+
+// ---------------------------------------------------------------------------
+// Layer 3b: Concurrent read-only --race stress test (placed first per C19)
+// ---------------------------------------------------------------------------
+
+@Test
+fun TestConcurrentReadOnlyRace(t: ^testing.Test) {
+	let src = BuildSyntheticMapJson(256, 256, 256)
+	let tm = box MustParse(t, src)
+	// Single-threaded expected checksum for one worker
+	var expected: I64 = 0
+	var it: I64 = 0
+	for it < 500 {
+		let tx = it * 7 % 256
+		let ty = it * 13 % 256
+		expected += tm.TileAt("ground", tx, ty)
+		if tm.IsSolid(tx, ty) {
+			expected += 1
+		}
+		let spawns = tm.ObjectsNamed("spawn")
+		expected += spawns.Len()
+		let c = tm.WorldToTile(it as F64 * 11.5 - 32.0, it as F64 * 9.25 - 16.0)
+		expected += c.tx + c.ty
+		let wp = tm.TileToWorld(tx, ty)
+		expected += (wp.x + wp.y) as I64
+		let vr = tm.VisibleRange(it as F64 * 5.0 - 40.0, it as F64 * 3.0 - 20.0, 320.0, 240.0)
+		expected += vr.Width() + vr.Height()
+		it += 1
+	}
+	// Spawn 4 concurrent read-only workers; avoid early return in spawn (C2)
+	let h0 = spawn {
+		var sum: I64 = 0
+		var i: I64 = 0
+		for i < 500 {
+			let tx = i * 7 % 256
+			let ty = i * 13 % 256
+			sum += tm.TileAt("ground", tx, ty)
+			if tm.IsSolid(tx, ty) {
+				sum += 1
+			}
+			let spawns = tm.ObjectsNamed("spawn")
+			sum += spawns.Len()
+			let c = tm.WorldToTile(i as F64 * 11.5 - 32.0, i as F64 * 9.25 - 16.0)
+			sum += c.tx + c.ty
+			let wp = tm.TileToWorld(tx, ty)
+			sum += (wp.x + wp.y) as I64
+			let vr = tm.VisibleRange(i as F64 * 5.0 - 40.0, i as F64 * 3.0 - 20.0, 320.0, 240.0)
+			sum += vr.Width() + vr.Height()
+			i += 1
+		}
+		sum
+	}
+	let h1 = spawn {
+		var sum: I64 = 0
+		var i: I64 = 0
+		for i < 500 {
+			let tx = i * 7 % 256
+			let ty = i * 13 % 256
+			sum += tm.TileAt("ground", tx, ty)
+			if tm.IsSolid(tx, ty) {
+				sum += 1
+			}
+			let spawns = tm.ObjectsNamed("spawn")
+			sum += spawns.Len()
+			let c = tm.WorldToTile(i as F64 * 11.5 - 32.0, i as F64 * 9.25 - 16.0)
+			sum += c.tx + c.ty
+			let wp = tm.TileToWorld(tx, ty)
+			sum += (wp.x + wp.y) as I64
+			let vr = tm.VisibleRange(i as F64 * 5.0 - 40.0, i as F64 * 3.0 - 20.0, 320.0, 240.0)
+			sum += vr.Width() + vr.Height()
+			i += 1
+		}
+		sum
+	}
+	let h2 = spawn {
+		var sum: I64 = 0
+		var i: I64 = 0
+		for i < 500 {
+			let tx = i * 7 % 256
+			let ty = i * 13 % 256
+			sum += tm.TileAt("ground", tx, ty)
+			if tm.IsSolid(tx, ty) {
+				sum += 1
+			}
+			let spawns = tm.ObjectsNamed("spawn")
+			sum += spawns.Len()
+			let c = tm.WorldToTile(i as F64 * 11.5 - 32.0, i as F64 * 9.25 - 16.0)
+			sum += c.tx + c.ty
+			let wp = tm.TileToWorld(tx, ty)
+			sum += (wp.x + wp.y) as I64
+			let vr = tm.VisibleRange(i as F64 * 5.0 - 40.0, i as F64 * 3.0 - 20.0, 320.0, 240.0)
+			sum += vr.Width() + vr.Height()
+			i += 1
+		}
+		sum
+	}
+	let h3 = spawn {
+		var sum: I64 = 0
+		var i: I64 = 0
+		for i < 500 {
+			let tx = i * 7 % 256
+			let ty = i * 13 % 256
+			sum += tm.TileAt("ground", tx, ty)
+			if tm.IsSolid(tx, ty) {
+				sum += 1
+			}
+			let spawns = tm.ObjectsNamed("spawn")
+			sum += spawns.Len()
+			let c = tm.WorldToTile(i as F64 * 11.5 - 32.0, i as F64 * 9.25 - 16.0)
+			sum += c.tx + c.ty
+			let wp = tm.TileToWorld(tx, ty)
+			sum += (wp.x + wp.y) as I64
+			let vr = tm.VisibleRange(i as F64 * 5.0 - 40.0, i as F64 * 3.0 - 20.0, 320.0, 240.0)
+			sum += vr.Width() + vr.Height()
+			i += 1
+		}
+		sum
+	}
+	t.Equal(h0.Join(), expected)
+	t.Equal(h1.Join(), expected)
+	t.Equal(h2.Join(), expected)
+	t.Equal(h3.Join(), expected)
+}
+
+// ---------------------------------------------------------------------------
+// Layer 1: Functional correctness tests
+// ---------------------------------------------------------------------------
+
+@Test
+fun TestParseValidMapAndQueries(t: ^testing.Test) {
+	let tm = MustParse(t, SampleMapJson())
+	t.Equal(tm.width, 4)
+	t.Equal(tm.height, 3)
+	t.Equal(tm.tileWidth, 16)
+	t.Equal(tm.tileHeight, 32)
+	t.Equal(tm.backgroundColor, "#0f172a")
+	t.Equal(tm.LayerCount(), 2)
+	t.Equal(tm.ObjectCount(), 3)
+	t.Equal(tm.Tilesets().Len(), 1)
+	t.Equal(tm.Tilesets()[0].name, "world")
+	t.Equal(tm.Tilesets()[0].firstGid, 1)
+
+	// Map-level properties
+	match tm.Property("author") {
+		.Some(v) => {
+			match v {
+				.StrVal(s) => t.Equal(s, "demo")
+				_ => t.Fail("expected StrVal for author")
+			}
+		}
+		.None => t.Fail("missing author property")
+	}
+
+	// Ground layer tiles including flipped GID (0x80000000 | 3 = 2147483651)
+	t.Equal(tm.TileAt("ground", 0, 0), 1)
+	t.Equal(tm.TileAt("ground", 3, 2), 12)
+	let rawFlipped = tm.TileAt("ground", 2, 0)
+	t.Equal(StripGidFlags(rawFlipped), 3)
+	t.Assert(IsFlippedH(rawFlipped))
+	t.Assert(!IsFlippedV(rawFlipped))
+	t.Assert(!IsFlippedD(rawFlipped))
+
+	// Out-of-bounds and missing layer return 0
+	t.Equal(tm.TileAt("ground", -1, 0), 0)
+	t.Equal(tm.TileAt("ground", 4, 0), 0)
+	t.Equal(tm.TileAt("ground", 0, 3), 0)
+	t.Equal(tm.TileAt("missing", 0, 0), 0)
+	t.Equal(tm.TileAtIndex(0, 1, 1), 6)
+	t.Equal(tm.TileAtIndex(99, 0, 0), 0)
+	t.Equal(tm.TileAtIndex(-1, 0, 0), 0)
+
+	// Layer lookup & TileLayer.TileAt
+	match tm.LayerIndex("ground") {
+		.Some(idx) => {
+			t.Equal(idx, 0)
+			match tm.LayerAt(idx) {
+				.Some(layer) => {
+					t.Equal(layer.TileAt(2, 1), 7)
+					t.Equal(layer.TileAt(-1, 0), 0)
+					t.Assert(!layer.isSolid)
+				}
+				.None => t.Fail("expected LayerAt(0)")
+			}
+		}
+		.None => t.Fail("expected LayerIndex(ground)")
+	}
+	match tm.LayerAt(5) {
+		.Some(_) => t.Fail("expected None for out-of-bounds LayerAt")
+		.None => {}
+	}
+
+	// Collision layer (case-insensitive "Collision") + tileset solid gid (firstgid 1 + id 5 = 6)
+	t.Assert(tm.IsSolid(0, 0))
+	t.Assert(tm.IsSolid(3, 0))
+	t.Assert(tm.IsSolid(0, 2))
+	t.Assert(tm.IsSolid(1, 2))
+	t.Assert(!tm.IsSolid(2, 2))
+	// Tile (1, 1) on ground has gid 6 which is marked solid in tileset
+	t.Assert(tm.IsSolid(1, 1))
+	t.Assert(!tm.IsSolid(2, 1))
+	// Out-of-bounds solidity is false
+	t.Assert(!tm.IsSolid(-1, 0))
+	t.Assert(!tm.IsSolid(4, 0))
+
+	// Objects & ObjectsNamed
+	let allObjs = tm.Objects()
+	t.Equal(allObjs.Len(), 3)
+	let players = tm.ObjectsNamed("player")
+	t.Equal(players.Len(), 1)
+	t.Equal(players[0].id, 10)
+	t.Equal(players[0].className, "Hero")
+	t.Equal(players[0].layerName, "spawns")
+	t.Assert(players[0].isPoint)
+	t.Assert(!players[0].isEllipse)
+	let coins = tm.ObjectsNamed("coin")
+	t.Equal(coins.Len(), 2)
+	t.Equal(coins[0].id, 11)
+	t.Equal(coins[0].className, "Pickup")
+	t.Assert(coins[0].isEllipse)
+	t.Equal(coins[1].gid, 2)
+	let none = tm.ObjectsNamed("ghost")
+	t.Equal(none.Len(), 0)
+
+	// ObjectsNamedInto reuse
+	var buf: List[MapObject] = []
+	let added = tm.ObjectsNamedInto("coin", var buf)
+	t.Equal(added, 2)
+	t.Equal(buf.Len(), 2)
+}
+
+@Test
+fun TestCoordConversionAndNegative(t: ^testing.Test) {
+	let tm = MustParse(t, SampleMapJson())
+	// tileWidth=16, tileHeight=32
+	let c0 = tm.WorldToTile(0.0, 0.0)
+	t.Equal(c0.tx, 0)
+	t.Equal(c0.ty, 0)
+	let c1 = tm.WorldToTile(15.9, 31.9)
+	t.Equal(c1.tx, 0)
+	t.Equal(c1.ty, 0)
+	let c2 = tm.WorldToTile(16.0, 32.0)
+	t.Equal(c2.tx, 1)
+	t.Equal(c2.ty, 1)
+	// Negative world coords floor downward
+	let cn1 = tm.WorldToTile(-0.1, -0.1)
+	t.Equal(cn1.tx, -1)
+	t.Equal(cn1.ty, -1)
+	let cn2 = tm.WorldToTile(-16.0, -32.0)
+	t.Equal(cn2.tx, -1)
+	t.Equal(cn2.ty, -1)
+	let cn3 = tm.WorldToTile(-16.1, -32.1)
+	t.Equal(cn3.tx, -2)
+	t.Equal(cn3.ty, -2)
+	// TileToWorld
+	let w0 = tm.TileToWorld(2, 3)
+	t.Assert(math.Abs(w0.x - 32.0) < 1e-9)
+	t.Assert(math.Abs(w0.y - 96.0) < 1e-9)
+	let wn = tm.TileToWorld(-2, -1)
+	t.Assert(math.Abs(wn.x - -32.0) < 1e-9)
+	t.Assert(math.Abs(wn.y - -32.0) < 1e-9)
+	// Round-trip
+	let rt = tm.WorldToTile(w0.x, w0.y)
+	t.Equal(rt.tx, 2)
+	t.Equal(rt.ty, 3)
+	// NaN safety
+	let nanCoord = tm.WorldToTile(0.0 / 0.0, 1.0 / 0.0)
+	t.Equal(nanCoord.tx, 0)
+}
+
+@Test
+fun TestVisibleRangeAndNegativeCamera(t: ^testing.Test) {
+	// Map: 4x3 tiles, tileWidth=16, tileHeight=32 => world [0,64) x [0,96)
+	let tm = MustParse(t, SampleMapJson())
+
+	// Normal exact slice
+	let r0 = tm.VisibleRange(0.0, 0.0, 32.0, 64.0)
+	t.Equal(r0.minTx, 0)
+	t.Equal(r0.minTy, 0)
+	t.Equal(r0.maxTx, 2)
+	t.Equal(r0.maxTy, 2)
+	t.Equal(r0.Width(), 2)
+	t.Equal(r0.Height(), 2)
+	t.Assert(!r0.IsEmpty())
+
+	// Partial overlap expands to cover touched tiles
+	let r1 = tm.VisibleRange(1.0, 1.0, 32.0, 64.0)
+	t.Equal(r1.minTx, 0)
+	t.Equal(r1.minTy, 0)
+	t.Equal(r1.maxTx, 3)
+	t.Equal(r1.maxTy, 3)
+
+	// Negative camera X/Y clamped to [0, ...)
+	let rNeg = tm.VisibleRange(-20.0, -40.0, 36.0, 72.0)
+	t.Equal(rNeg.minTx, 0)
+	t.Equal(rNeg.minTy, 0)
+	t.Equal(rNeg.maxTx, 1)
+	t.Equal(rNeg.maxTy, 1)
+
+	// Oversized viewport clamped to full map [0, 4) x [0, 3)
+	let rBig = tm.VisibleRange(-500.0, -500.0, 2000.0, 2000.0)
+	t.Equal(rBig.minTx, 0)
+	t.Equal(rBig.minTy, 0)
+	t.Equal(rBig.maxTx, 4)
+	t.Equal(rBig.maxTy, 3)
+
+	// Completely off-map viewports return empty
+	t.Assert(tm.VisibleRange(-100.0, 0.0, 50.0, 50.0).IsEmpty())
+	t.Assert(tm.VisibleRange(64.0, 0.0, 50.0, 50.0).IsEmpty())
+	t.Assert(tm.VisibleRange(0.0, -100.0, 50.0, 50.0).IsEmpty())
+	t.Assert(tm.VisibleRange(0.0, 96.0, 50.0, 50.0).IsEmpty())
+
+	// Zero / negative / NaN / Inf viewports return empty
+	t.Assert(tm.VisibleRange(0.0, 0.0, 0.0, 64.0).IsEmpty())
+	t.Assert(tm.VisibleRange(0.0, 0.0, 64.0, -10.0).IsEmpty())
+	t.Assert(tm.VisibleRange(0.0 / 0.0, 0.0, 32.0, 32.0).IsEmpty())
+	t.Assert(tm.VisibleRange(0.0, 0.0, 1.0 / 0.0, 32.0).IsEmpty())
+
+	// Bottom-right corner touch
+	let rCorner = tm.VisibleRange(50.0, 80.0, 50.0, 50.0)
+	t.Equal(rCorner.minTx, 3)
+	t.Equal(rCorner.minTy, 2)
+	t.Equal(rCorner.maxTx, 4)
+	t.Equal(rCorner.maxTy, 3)
+}
+
+@Test
+fun TestSolidLayerPropertyAndCsvEncoding(t: ^testing.Test) {
+	let src = "{\"width\":2,\"height\":2,\"tilewidth\":16,\"tileheight\":16,\"layers\":[{\"type\":\"tilelayer\",\"name\":\"blocked_meta\",\"encoding\":\"csv\",\"properties\":[{\"name\":\"solid\",\"type\":\"bool\",\"value\":true}],\"data\":[0,1,0,0]}]}"
+	let tm = MustParse(t, src)
+	t.Assert(!tm.IsSolid(0, 0))
+	t.Assert(tm.IsSolid(1, 0))
+	t.Assert(!tm.IsSolid(0, 1))
+	t.Assert(!tm.IsSolid(1, 1))
+	let flipped = GID_FLIP_V | GID_FLIP_D | 7
+	t.Equal(StripGidFlags(flipped), 7)
+	t.Assert(!IsFlippedH(flipped))
+	t.Assert(IsFlippedV(flipped))
+	t.Assert(IsFlippedD(flipped))
+}
+
+@Test
+fun TestErrorToString(t: ^testing.Test) {
+	t.Equal(TilemapError.BadJson("").ToString(), "bad json")
+	t.Equal(TilemapError.BadMap("oops").ToString(), "oops")
+	t.Equal(TilemapError.LimitExceeded("").ToString(), "limit exceeded")
+	t.Equal(TilemapError.New(.BadMap, "msg").ToString(), "msg")
+}
+
+// ---------------------------------------------------------------------------
+// Layer 2: Adversarial & limits matrix
+// ---------------------------------------------------------------------------
+
+@Test
+fun TestRejectInvalidJsonAndDuplicateKeys(t: ^testing.Test) {
+	ExpectErrKind(t, TileMap.Parse(""), .BadJson, "empty")
+	ExpectErrKind(t, TileMap.Parse("{"), .BadJson, "truncated")
+	ExpectErrKind(t, TileMap.Parse("{}}"), .BadJson, "trailing")
+	// Duplicate key in root
+	ExpectErrKind(t, TileMap.Parse("{\"width\":1,\"width\":1,\"height\":1,\"tilewidth\":16,\"tileheight\":16,\"layers\":[]}"), .BadJson, "dup root key")
+	// Duplicate key in nested layer
+	ExpectErrKind(t, TileMap.Parse("{\"width\":1,\"height\":1,\"tilewidth\":16,\"tileheight\":16,\"layers\":[{\"type\":\"tilelayer\",\"type\":\"tilelayer\",\"data\":[0]}]}"), .BadJson, "dup nested key")
+	// Excessive JSON depth
+	var lim = TilemapLimits.Default()
+	lim.maxJsonDepth = 3
+	ExpectErrKind(t, TileMap.ParseWithLimits("{\"width\":1,\"height\":1,\"tilewidth\":16,\"tileheight\":16,\"layers\":[{\"type\":\"tilelayer\",\"data\":[0]}]}", lim), .BadJson, "maxDepth exceeded")
+	lim.maxJsonDepth = 4
+	match TileMap.ParseWithLimits("{\"width\":1,\"height\":1,\"tilewidth\":16,\"tileheight\":16,\"layers\":[{\"type\":\"tilelayer\",\"data\":[0]}]}", lim) {
+		.Ok(m) => t.Equal(m.width, 1)
+		.Err(e) => t.Fail("expected Ok at exact maxJsonDepth=4, got " + e.ToString())
+	}
+}
+
+@Test
+fun TestRejectBadMapDimensionsAndMismatch(t: ^testing.Test) {
+	// Negative / zero dims
+	ExpectErrKind(t, TileMap.Parse("{\"width\":0,\"height\":2,\"tilewidth\":16,\"tileheight\":16,\"layers\":[]}"), .BadMap, "width=0")
+	ExpectErrKind(t, TileMap.Parse("{\"width\":-2,\"height\":2,\"tilewidth\":16,\"tileheight\":16,\"layers\":[]}"), .BadMap, "width=-2")
+	ExpectErrKind(t, TileMap.Parse("{\"width\":2,\"height\":-1,\"tilewidth\":16,\"tileheight\":16,\"layers\":[]}"), .BadMap, "height=-1")
+	ExpectErrKind(t, TileMap.Parse("{\"width\":2,\"height\":2,\"tilewidth\":0,\"tileheight\":16,\"layers\":[]}"), .BadMap, "tilewidth=0")
+	ExpectErrKind(t, TileMap.Parse("{\"width\":2,\"height\":2,\"tilewidth\":16,\"tileheight\":-8,\"layers\":[]}"), .BadMap, "tileheight=-8")
+	// Data length mismatch (short & long)
+	ExpectErrKind(t, TileMap.Parse("{\"width\":2,\"height\":2,\"tilewidth\":16,\"tileheight\":16,\"layers\":[{\"type\":\"tilelayer\",\"data\":[1,2,3]}]}"), .BadMap, "data short")
+	ExpectErrKind(t, TileMap.Parse("{\"width\":2,\"height\":2,\"tilewidth\":16,\"tileheight\":16,\"layers\":[{\"type\":\"tilelayer\",\"data\":[1,2,3,4,5]}]}"), .BadMap, "data long")
+	// Layer dimensions mismatch
+	ExpectErrKind(t, TileMap.Parse("{\"width\":2,\"height\":2,\"tilewidth\":16,\"tileheight\":16,\"layers\":[{\"type\":\"tilelayer\",\"width\":3,\"height\":2,\"data\":[1,2,3,4]}]}"), .BadMap, "layer width mismatch")
+	// Bad gid entries
+	ExpectErrKind(t, TileMap.Parse("{\"width\":2,\"height\":1,\"tilewidth\":16,\"tileheight\":16,\"layers\":[{\"type\":\"tilelayer\",\"data\":[-1,0]}]}"), .BadMap, "negative gid")
+	ExpectErrKind(t, TileMap.Parse("{\"width\":2,\"height\":1,\"tilewidth\":16,\"tileheight\":16,\"layers\":[{\"type\":\"tilelayer\",\"data\":[4294967296,0]}]}"), .BadMap, "gid > u32")
+	ExpectErrKind(t, TileMap.Parse("{\"width\":2,\"height\":1,\"tilewidth\":16,\"tileheight\":16,\"layers\":[{\"type\":\"tilelayer\",\"data\":[\"1\",0]}]}"), .BadMap, "string gid")
+	// Unsupported orientation, infinite, encoding, layer type
+	ExpectErrKind(t, TileMap.Parse("{\"orientation\":\"isometric\",\"width\":1,\"height\":1,\"tilewidth\":16,\"tileheight\":16,\"layers\":[]}"), .BadMap, "isometric")
+	ExpectErrKind(t, TileMap.Parse("{\"infinite\":true,\"width\":1,\"height\":1,\"tilewidth\":16,\"tileheight\":16,\"layers\":[]}"), .BadMap, "infinite")
+	ExpectErrKind(t, TileMap.Parse("{\"width\":1,\"height\":1,\"tilewidth\":16,\"tileheight\":16,\"layers\":[{\"type\":\"tilelayer\",\"encoding\":\"base64\",\"data\":[1]}]}"), .BadMap, "base64")
+	ExpectErrKind(t, TileMap.Parse("{\"width\":1,\"height\":1,\"tilewidth\":16,\"tileheight\":16,\"layers\":[{\"type\":\"group\"}]}"), .BadMap, "group layer")
+	// Missing required fields
+	ExpectErrKind(t, TileMap.Parse("{\"width\":1,\"height\":1,\"tilewidth\":16,\"tileheight\":16}"), .BadMap, "missing layers")
+	ExpectErrKind(t, TileMap.Parse("{\"width\":1,\"height\":1,\"tilewidth\":16,\"tileheight\":16,\"layers\":[{\"type\":\"tilelayer\"}]}"), .BadMap, "missing data")
+}
+
+@Test
+fun TestLimitsExactAndPlusOne(t: ^testing.Test) {
+	let src = "{\"width\":2,\"height\":2,\"tilewidth\":16,\"tileheight\":16,\"layers\":[{\"type\":\"tilelayer\",\"name\":\"g\",\"data\":[1,2,3,4]},{\"type\":\"objectgroup\",\"name\":\"o\",\"objects\":[{\"id\":1,\"name\":\"a\"},{\"id\":2,\"name\":\"b\"}]}]}"
+
+	// Exact limits succeed
+	let exact = TilemapLimits{
+		maxWidth: 2
+		maxHeight: 2
+		maxLayers: 2
+		maxObjects: 2
+		maxTiles: 4
+		maxInputBytes: src.Len()
+		maxJsonDepth: 128
+	}
+	match TileMap.ParseWithLimits(src, exact) {
+		.Ok(m) => {
+			t.Equal(m.width, 2)
+			t.Equal(m.ObjectCount(), 2)
+		}
+		.Err(e) => t.Fail("exact limits failed: " + e.ToString())
+	}
+
+	// Each limit minus 1 triggers LimitExceeded
+	var badW = exact
+	badW.maxWidth = 1
+	ExpectErrKind(t, TileMap.ParseWithLimits(src, badW), .LimitExceeded, "maxWidth")
+
+	var badH = exact
+	badH.maxHeight = 1
+	ExpectErrKind(t, TileMap.ParseWithLimits(src, badH), .LimitExceeded, "maxHeight")
+
+	var badL = exact
+	badL.maxLayers = 1
+	ExpectErrKind(t, TileMap.ParseWithLimits(src, badL), .LimitExceeded, "maxLayers")
+
+	var badO = exact
+	badO.maxObjects = 1
+	ExpectErrKind(t, TileMap.ParseWithLimits(src, badO), .LimitExceeded, "maxObjects")
+
+	var badT = exact
+	badT.maxTiles = 3
+	ExpectErrKind(t, TileMap.ParseWithLimits(src, badT), .LimitExceeded, "maxTiles")
+
+	var badB = exact
+	badB.maxInputBytes = src.Len() - 1
+	ExpectErrKind(t, TileMap.ParseWithLimits(src, badB), .LimitExceeded, "maxInputBytes")
+
+	// Negative limit rejected
+	var negLim = exact
+	negLim.maxObjects = -1
+	ExpectErrKind(t, TileMap.ParseWithLimits(src, negLim), .BadMap, "negative limit")
+
+	// Huge overflow dimensions rejected before allocation
+	ExpectErrKind(t, TileMap.Parse("{\"width\":1000000000,\"height\":1000000000,\"tilewidth\":16,\"tileheight\":16,\"layers\":[]}"), .LimitExceeded, "overflow dims")
+	// tileset firstgid + id overflow rejected
+	ExpectErrKind(t, TileMap.Parse("{\"width\":1,\"height\":1,\"tilewidth\":16,\"tileheight\":16,\"tilesets\":[{\"firstgid\":4294967290,\"tiles\":[{\"id\":10}]}],\"layers\":[]}"), .BadMap, "tileset id overflow")
+}
+
+// ---------------------------------------------------------------------------
+// Layer 3a: 256x256 map stress test
+// ---------------------------------------------------------------------------
+
+@Test
+fun TestStress256x256(t: ^testing.Test) {
+	let src = BuildSyntheticMapJson(256, 256, 256)
+	let tm = MustParse(t, src)
+	t.Equal(tm.width, 256)
+	t.Equal(tm.height, 256)
+	t.Equal(tm.LayerCount(), 2)
+	t.Equal(tm.ObjectCount(), 256)
+
+	// Verify exact sum over all 65,536 ground tiles and border collision invariant
+	var groundSum: I64 = 0
+	var solidCount: I64 = 0
+	var y: I64 = 0
+	for y < 256 {
+		var x: I64 = 0
+		for x < 256 {
+			let idx = y * 256 + x
+			let g = tm.TileAt("ground", x, y)
+			t.Equal(g, idx % 16 + 1)
+			groundSum += g
+			let isBorder = x == 0 || y == 0 || x == 255 || y == 255
+			if tm.IsSolid(x, y) {
+				t.Assert(isBorder)
+				solidCount += 1
+			} else {
+				t.Assert(!isBorder)
+			}
+			x += 1
+		}
+		y += 1
+	}
+	// Average value of (1..16) is 8.5 => 65536 * 8.5 = 557056
+	t.Equal(groundSum, 557056)
+	// Perimeter of 256x256 = 256*4 - 4 = 1020
+	t.Equal(solidCount, 1020)
+
+	// Exact object counts (256 total: 32 spawn, 32 chest, 192 coin)
+	t.Equal(tm.ObjectsNamed("spawn").Len(), 32)
+	t.Equal(tm.ObjectsNamed("chest").Len(), 32)
+	t.Equal(tm.ObjectsNamed("coin").Len(), 192)
+}

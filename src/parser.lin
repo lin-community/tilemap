@@ -1,0 +1,472 @@
+//! Strict orthogonal Tiled JSON parser with pre-allocation safety limits.
+
+import core.math
+import std.json
+
+fun ToLowerAscii(s: String) -> String {
+	let n = s.Len()
+	if n == 0 { return s }
+	var needsLower = false
+	var i = 0
+	for i < n {
+		let b = s.ByteAt(i)
+		if b >= b'A' && b <= b'Z' {
+			needsLower = true
+			break
+		}
+		i += 1
+	}
+	if !needsLower { return s }
+	let sb = StringBuilder.WithCapacity(n)
+	i = 0
+	for i < n {
+		let b = s.ByteAt(i)
+		if b >= b'A' && b <= b'Z' {
+			sb.AppendByte(b + 32u8)
+		} else {
+			sb.AppendByte(b)
+		}
+		i += 1
+	}
+	sb.Build()
+}
+
+fun IsSolidLayerName(name: String) -> Bool {
+	let lower = ToLowerAscii(name)
+	lower == "collision" || lower == "solid" || lower == "walls"
+}
+
+fun ExpectObj(v: json.JsonValue, ctx: String) -> Map[String, json.JsonValue] ! TilemapError {
+	match v {
+		.Obj(m) => .Ok(m)
+		_ => .Err(TilemapError.BadMap("expected JSON object for " + ctx))
+	}
+}
+
+fun ExpectArr(v: json.JsonValue, ctx: String) -> List[json.JsonValue] ! TilemapError {
+	match v {
+		.Arr(a) => .Ok(a)
+		_ => .Err(TilemapError.BadMap("expected JSON array for " + ctx))
+	}
+}
+
+fun ReqInt(obj: Map[String, json.JsonValue], key: String, ctx: String) -> I64 ! TilemapError {
+	match obj.Get(key) {
+		.Some(v) => {
+			match v {
+				.Int(n) => .Ok(n)
+				_ => .Err(TilemapError.BadMap("field '" + key + "' must be an integer in " + ctx))
+			}
+		}
+		.None => .Err(TilemapError.BadMap("missing required field '" + key + "' in " + ctx))
+	}
+}
+
+fun OptInt(obj: Map[String, json.JsonValue], key: String, defVal: I64, ctx: String) -> I64 ! TilemapError {
+	match obj.Get(key) {
+		.Some(v) => {
+			match v {
+				.Int(n) => .Ok(n)
+				_ => .Err(TilemapError.BadMap("field '" + key + "' must be an integer in " + ctx))
+			}
+		}
+		.None => .Ok(defVal)
+	}
+}
+
+fun OptNum(obj: Map[String, json.JsonValue], key: String, defVal: F64, ctx: String) -> F64 ! TilemapError {
+	match obj.Get(key) {
+		.Some(v) => {
+			match v {
+				.Int(n) => .Ok(n as F64)
+				.Float(f) => {
+					if !math.IsFinite(f) {
+						return .Err(TilemapError.BadMap("field '" + key + "' must be finite in " + ctx))
+					}
+					.Ok(f)
+				}
+				_ => .Err(TilemapError.BadMap("field '" + key + "' must be a number in " + ctx))
+			}
+		}
+		.None => .Ok(defVal)
+	}
+}
+
+fun OptBool(obj: Map[String, json.JsonValue], key: String, defVal: Bool, ctx: String) -> Bool ! TilemapError {
+	match obj.Get(key) {
+		.Some(v) => {
+			match v {
+				.Bool(b) => .Ok(b)
+				_ => .Err(TilemapError.BadMap("field '" + key + "' must be a boolean in " + ctx))
+			}
+		}
+		.None => .Ok(defVal)
+	}
+}
+
+fun OptStr(obj: Map[String, json.JsonValue], key: String, defVal: String, ctx: String) -> String ! TilemapError {
+	match obj.Get(key) {
+		.Some(v) => {
+			match v {
+				.Str(s) => .Ok(s)
+				_ => .Err(TilemapError.BadMap("field '" + key + "' must be a string in " + ctx))
+			}
+		}
+		.None => .Ok(defVal)
+	}
+}
+
+fun ParseProperties(obj: Map[String, json.JsonValue], ctx: String) -> Map[String, PropertyValue] ! TilemapError {
+	let out: Map[String, PropertyValue] = [:]
+	let propsVal = match obj.Get("properties") {
+		.Some(v) => v
+		.None => {
+			return .Ok(out)
+		}
+	}
+	let arr = try ExpectArr(propsVal, ctx + ".properties")
+	var i = 0
+	for i < arr.Len() {
+		let pObj = try ExpectObj(arr[i], ctx + ".properties[" + i.ToString() + "]")
+		let name = try OptStr(pObj, "name", "", ctx + ".properties[" + i.ToString() + "]")
+		if name.Len() == 0 {
+			return .Err(TilemapError.BadMap("property missing non-empty 'name' in " + ctx))
+		}
+		let rawVal = match pObj.Get("value") {
+			.Some(v) => v
+			.None => {
+				return .Err(TilemapError.BadMap("property '" + name + "' missing 'value' in " + ctx))
+			}
+		}
+		let parsed: PropertyValue = match rawVal {
+			.Bool(b) => PropertyValue.BoolVal(b)
+			.Int(n) => PropertyValue.IntVal(n)
+			.Float(f) => {
+				if !math.IsFinite(f) {
+					return .Err(TilemapError.BadMap("property '" + name + "' must be finite in " + ctx))
+				}
+				PropertyValue.FloatVal(f)
+			}
+			.Str(s) => PropertyValue.StrVal(s)
+			_ => {
+				return .Err(TilemapError.BadMap("unsupported property value type for '" + name + "' in " + ctx))
+			}
+		}
+		out.Set(name, parsed)
+		i += 1
+	}
+	.Ok(out)
+}
+
+fun HasTrueBoolProp(props: Map[String, PropertyValue], key: String) -> Bool {
+	match props.Get(key) {
+		.Some(v) => {
+			match v {
+				.BoolVal(b) => b
+				_ => false
+			}
+		}
+		.None => false
+	}
+}
+
+fun ValidateLimits(limits: TilemapLimits) -> Unit ! TilemapError {
+	if limits.maxWidth < 0 || limits.maxHeight < 0 || limits.maxLayers < 0 || limits.maxObjects < 0 || limits.maxTiles < 0 || limits.maxInputBytes < 0 || limits.maxJsonDepth < 0 {
+		return .Err(TilemapError.BadMap("TilemapLimits fields must be non-negative"))
+	}
+	.Ok(.())
+}
+
+fun ParseTilesets(root: Map[String, json.JsonValue], solidGids: Map[I64, Bool]) -> List[TilesetRef] ! TilemapError {
+	let out: List[TilesetRef] = []
+	let tsVal = match root.Get("tilesets") {
+		.Some(v) => v
+		.None => {
+			return .Ok(out)
+		}
+	}
+	let arr = try ExpectArr(tsVal, "map.tilesets")
+	var i = 0
+	for i < arr.Len() {
+		let ctx = "tilesets[" + i.ToString() + "]"
+		let tsObj = try ExpectObj(arr[i], ctx)
+		let firstGid = try ReqInt(tsObj, "firstgid", ctx)
+		if firstGid < 1 || firstGid > GID_MAX_U32 {
+			return .Err(TilemapError.BadMap("firstgid out of valid range in " + ctx))
+		}
+		let name = try OptStr(tsObj, "name", "", ctx)
+		let source = try OptStr(tsObj, "source", "", ctx)
+		let tw = try OptInt(tsObj, "tilewidth", 0, ctx)
+		let th = try OptInt(tsObj, "tileheight", 0, ctx)
+		let count = try OptInt(tsObj, "tilecount", 0, ctx)
+		let cols = try OptInt(tsObj, "columns", 0, ctx)
+		if tw < 0 || th < 0 || count < 0 || cols < 0 {
+			return .Err(TilemapError.BadMap("negative tileset dimensions in " + ctx))
+		}
+		match tsObj.Get("tiles") {
+			.Some(tilesVal) => {
+				let tilesArr = try ExpectArr(tilesVal, ctx + ".tiles")
+				var j = 0
+				for j < tilesArr.Len() {
+					let tCtx = ctx + ".tiles[" + j.ToString() + "]"
+					let tObj = try ExpectObj(tilesArr[j], tCtx)
+					let id = try ReqInt(tObj, "id", tCtx)
+					if id < 0 || id > GID_MAX_U32 - firstGid {
+						return .Err(TilemapError.BadMap("tile id out of valid range in " + tCtx))
+					}
+					let tProps = try ParseProperties(tObj, tCtx)
+					if HasTrueBoolProp(tProps, "solid") || HasTrueBoolProp(tProps, "collidable") {
+						solidGids.Set(firstGid + id, true)
+					}
+					j += 1
+				}
+			}
+			.None => {}
+		}
+		out.Push(TilesetRef{
+			firstGid: firstGid
+			name: name
+			source: source
+			tileWidth: tw
+			tileHeight: th
+			tileCount: count
+			columns: cols
+		})
+		i += 1
+	}
+	.Ok(out)
+}
+
+fun ParseTileLayer(obj: Map[String, json.JsonValue], mapW: I64, mapH: I64, expectedLen: I64, ctx: String) -> TileLayer ! TilemapError {
+	let name = try OptStr(obj, "name", "", ctx)
+	let lw = try OptInt(obj, "width", mapW, ctx)
+	let lh = try OptInt(obj, "height", mapH, ctx)
+	if lw != mapW || lh != mapH {
+		return .Err(TilemapError.BadMap("tilelayer dimensions do not match map dimensions in " + ctx))
+	}
+	let enc = try OptStr(obj, "encoding", "", ctx)
+	if enc.Len() > 0 && enc != "csv" {
+		return .Err(TilemapError.BadMap("unsupported tilelayer encoding '" + enc + "' in " + ctx))
+	}
+	let visible = try OptBool(obj, "visible", true, ctx)
+	let opacity = try OptNum(obj, "opacity", 1.0, ctx)
+	let offsetX = try OptInt(obj, "x", 0, ctx)
+	let offsetY = try OptInt(obj, "y", 0, ctx)
+	let props = try ParseProperties(obj, ctx)
+	let dataVal = match obj.Get("data") {
+		.Some(v) => v
+		.None => {
+			return .Err(TilemapError.BadMap("missing required field 'data' in " + ctx))
+		}
+	}
+	let dataArr = try ExpectArr(dataVal, ctx + ".data")
+	if dataArr.Len() != expectedLen {
+		return .Err(TilemapError.BadMap("tilelayer data length " + dataArr.Len().ToString() + " != expected " + expectedLen.ToString() + " in " + ctx))
+	}
+	let tiles = List[I64].WithCapacity(expectedLen)
+	var i = 0
+	for i < expectedLen {
+		match dataArr[i] {
+			.Int(gid) => {
+				if gid < 0 || gid > GID_MAX_U32 {
+					return .Err(TilemapError.BadMap("invalid tile gid at index " + i.ToString() + " in " + ctx))
+				}
+				tiles.Push(gid)
+			}
+			_ => {
+				return .Err(TilemapError.BadMap("tilelayer data entry must be an integer at index " + i.ToString() + " in " + ctx))
+			}
+		}
+		i += 1
+	}
+	let isSolid = IsSolidLayerName(name) || HasTrueBoolProp(props, "solid") || HasTrueBoolProp(props, "collidable")
+	.Ok(TileLayer{
+		name: name
+		width: mapW
+		height: mapH
+		visible: visible
+		opacity: opacity
+		offsetX: offsetX
+		offsetY: offsetY
+		isSolid: isSolid
+		data: tiles
+		properties: props
+	})
+}
+
+fun ParseObjectGroup(obj: Map[String, json.JsonValue], limits: TilemapLimits, outObjs: List[MapObject], objsByName: Map[String, List[I64]], ctx: String) -> Unit ! TilemapError {
+	let layerName = try OptStr(obj, "name", "", ctx)
+	let objsVal = match obj.Get("objects") {
+		.Some(v) => v
+		.None => {
+			return .Ok(.())
+		}
+	}
+	let arr = try ExpectArr(objsVal, ctx + ".objects")
+	if arr.Len() > limits.maxObjects - outObjs.Len() {
+		return .Err(TilemapError.LimitExceeded("object count exceeds maxObjects=" + limits.maxObjects.ToString()))
+	}
+	var i = 0
+	for i < arr.Len() {
+		let oCtx = ctx + ".objects[" + i.ToString() + "]"
+		let oObj = try ExpectObj(arr[i], oCtx)
+		let id = try OptInt(oObj, "id", 0, oCtx)
+		let name = try OptStr(oObj, "name", "", oCtx)
+		let classFallback = try OptStr(oObj, "type", "", oCtx)
+		let className = try OptStr(oObj, "class", classFallback, oCtx)
+		let x = try OptNum(oObj, "x", 0.0, oCtx)
+		let y = try OptNum(oObj, "y", 0.0, oCtx)
+		let w = try OptNum(oObj, "width", 0.0, oCtx)
+		let h = try OptNum(oObj, "height", 0.0, oCtx)
+		let rot = try OptNum(oObj, "rotation", 0.0, oCtx)
+		let gid = try OptInt(oObj, "gid", 0, oCtx)
+		if gid < 0 || gid > GID_MAX_U32 {
+			return .Err(TilemapError.BadMap("object gid out of valid range in " + oCtx))
+		}
+		let visible = try OptBool(oObj, "visible", true, oCtx)
+		let isPoint = try OptBool(oObj, "point", false, oCtx)
+		let isEllipse = try OptBool(oObj, "ellipse", false, oCtx)
+		let props = try ParseProperties(oObj, oCtx)
+		let idx = outObjs.Len()
+		outObjs.Push(MapObject{
+			id: id
+			name: name
+			className: className
+			layerName: layerName
+			x: x
+			y: y
+			width: w
+			height: h
+			rotation: rot
+			gid: gid
+			visible: visible
+			isPoint: isPoint
+			isEllipse: isEllipse
+			properties: props
+		})
+		if name.Len() > 0 {
+			match objsByName.Get(name) {
+				.Some(indices) => {
+					indices.Push(idx)
+				}
+				.None => {
+					let indices: List[I64] = [idx]
+					objsByName.Set(name, indices)
+				}
+			}
+		}
+		i += 1
+	}
+	.Ok(.())
+}
+
+fun ParseTileMapJson(src: String, limits: TilemapLimits) -> TileMap ! TilemapError {
+	try ValidateLimits(limits)
+	if src.Len() > limits.maxInputBytes {
+		return .Err(TilemapError.LimitExceeded("input size " + src.Len().ToString() + " exceeds maxInputBytes=" + limits.maxInputBytes.ToString()))
+	}
+	let parseOpts = json.ParseOptions{ allowDuplicateKeys: false; maxDepth: limits.maxJsonDepth }
+	let doc = match json.ParseWith(src, parseOpts) {
+		.Ok(v) => v
+		.Err(e) => {
+			return .Err(TilemapError.BadJson(e.ToString()))
+		}
+	}
+	let root = try ExpectObj(doc, "map root")
+	let orient = try OptStr(root, "orientation", "orthogonal", "map root")
+	if orient != "orthogonal" {
+		return .Err(TilemapError.BadMap("unsupported orientation '" + orient + "'; only 'orthogonal' is supported"))
+	}
+	let infinite = try OptBool(root, "infinite", false, "map root")
+	if infinite {
+		return .Err(TilemapError.BadMap("infinite chunked maps are not supported"))
+	}
+	let width = try ReqInt(root, "width", "map root")
+	let height = try ReqInt(root, "height", "map root")
+	if width <= 0 || height <= 0 {
+		return .Err(TilemapError.BadMap("map dimensions must be positive"))
+	}
+	if width > limits.maxWidth {
+		return .Err(TilemapError.LimitExceeded("map width " + width.ToString() + " exceeds maxWidth=" + limits.maxWidth.ToString()))
+	}
+	if height > limits.maxHeight {
+		return .Err(TilemapError.LimitExceeded("map height " + height.ToString() + " exceeds maxHeight=" + limits.maxHeight.ToString()))
+	}
+	if width > limits.maxTiles / height {
+		return .Err(TilemapError.LimitExceeded("map tile count exceeds maxTiles=" + limits.maxTiles.ToString()))
+	}
+	let tileCount = width * height
+	let tileWidth = try ReqInt(root, "tilewidth", "map root")
+	let tileHeight = try ReqInt(root, "tileheight", "map root")
+	if tileWidth <= 0 || tileHeight <= 0 {
+		return .Err(TilemapError.BadMap("tile dimensions must be positive"))
+	}
+	let backgroundColor = try OptStr(root, "backgroundcolor", "", "map root")
+	let mapProps = try ParseProperties(root, "map root")
+	let solidGids: Map[I64, Bool] = [:]
+	let tilesets = try ParseTilesets(root, solidGids)
+	let layersVal = match root.Get("layers") {
+		.Some(v) => v
+		.None => {
+			return .Err(TilemapError.BadMap("missing required field 'layers' in map root"))
+		}
+	}
+	let layersArr = try ExpectArr(layersVal, "map.layers")
+	if layersArr.Len() > limits.maxLayers {
+		return .Err(TilemapError.LimitExceeded("layer count " + layersArr.Len().ToString() + " exceeds maxLayers=" + limits.maxLayers.ToString()))
+	}
+	let tileLayers: List[TileLayer] = []
+	let tileLayerIndex: Map[String, I64] = [:]
+	let solidLayerIndices: List[I64] = []
+	let objects: List[MapObject] = []
+	let objectsByName: Map[String, List[I64]] = [:]
+	var i = 0
+	for i < layersArr.Len() {
+		let ctx = "layers[" + i.ToString() + "]"
+		let lObj = try ExpectObj(layersArr[i], ctx)
+		let lType = try ReqIntOrType(lObj, ctx)
+		if lType == "tilelayer" {
+			let layer = try ParseTileLayer(lObj, width, height, tileCount, ctx)
+			let idx = tileLayers.Len()
+			if layer.name.Len() > 0 && !tileLayerIndex.Has(layer.name) {
+				tileLayerIndex.Set(layer.name, idx)
+			}
+			if layer.isSolid {
+				solidLayerIndices.Push(idx)
+			}
+			tileLayers.Push(layer)
+		} else if lType == "objectgroup" {
+			try ParseObjectGroup(lObj, limits, objects, objectsByName, ctx)
+		} else {
+			return .Err(TilemapError.BadMap("unsupported layer type '" + lType + "' in " + ctx))
+		}
+		i += 1
+	}
+	.Ok(TileMap{
+		width: width
+		height: height
+		tileWidth: tileWidth
+		tileHeight: tileHeight
+		backgroundColor: backgroundColor
+		tileLayers: tileLayers
+		tileLayerIndex: tileLayerIndex
+		solidLayerIndices: solidLayerIndices
+		solidGids: solidGids
+		objects: objects
+		objectsByName: objectsByName
+		tilesets: tilesets
+		properties: mapProps
+	})
+}
+
+fun ReqIntOrType(obj: Map[String, json.JsonValue], ctx: String) -> String ! TilemapError {
+	match obj.Get("type") {
+		.Some(v) => {
+			match v {
+				.Str(s) => .Ok(s)
+				_ => .Err(TilemapError.BadMap("field 'type' must be a string in " + ctx))
+			}
+		}
+		.None => .Err(TilemapError.BadMap("missing required field 'type' in " + ctx))
+	}
+}
