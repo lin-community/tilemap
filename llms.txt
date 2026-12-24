@@ -1,0 +1,66 @@
+# Lin Programming Language — LLM Reference (lin 0.21.0)
+
+> Auto-generated directly from the compiler's embedded prelude SSOT and source ASTs (`lin doc --format llms`).
+
+## Syntax & Anti-Hallucination Quick Reference
+- **Declarations**: `fun Name(a: I64, b: String) -> I64 { ... }`, `let x = 1` (immutable), `var y = 2` (mutable), `const N = 10`. Visibility: `pub`, `internal`, or private by default. No `fn`, `mut`, `:=`, or mandatory semicolons.
+- **Methods & Traits**: `def Point { pub fun Len(self) -> F64 { ... }; pub fun Move(var self, dx: F64) { ... } }` and `def Point: ToString { ... }` (use `def`, NOT `impl`).
+- **Types & Generics**: `I8/I16/I32/I64/I128/ISize`, `U8/U16/U32/U64/U128/USize`, `F16/F32/F64`, `Bool`, `Char`, `String`, `Unit` (`F16`/`I128`/`U128` are non-FFI-safe across `@Extern`/`@Export`). Generics use brackets: `List[T]`, `Map[K, V]`, `Set[T]`, `?T` (`Option[T]`), `T ! E` (`Result[T, E]`), `^T` (heap ref), `*T` (unsafe raw ptr).
+- **Literals & Strings**: list `[1, 2]`, map `["k": 1]`, empty map `[:]`, struct `Point{ x: 1; y: 2 }` (separate inline fields with `;` or newlines, NOT `,`), byte literal `b'a'`, string interpolation `"hi ${name}"`, multiline indent-stripped `"""..."""` (content begins on next line), and raw strings `#"no "escape""#` / `#"""..."""#`.
+- **Control Flow**: `if cond { ... } else { ... }`, `if let .Some(v) = opt { ... }`, `for x in xs { ... }`, `for cond { ... }` (NO `while` keyword), `match v { .Ok(x) => x; .Err(e) => ... }`, `defer { ... }`.
+- **Error Handling**: `Result[T, E]` is written `T ! E` with `.Ok(v)` / `.Err(e)`. Propagate errors with prefix `try expr` (NOT postfix `?`). Coalesce `?T` with `opt ?? fallback`.
+- **Concurrency**: `let tk = spawn { ... }; tk.Join()`, `Channel[T].New(cap)` (`ch <- v`, `<-ch`), `Mutex[T].New(init)` (`.With[R]((st) => ...)` / `.Get()` / `.Set(v)`).
+- **Attributes & Testing**: `@Test fun TestFoo(t: ^testing.Test)`, `@Bench fun BenchFoo(b: ^testing.Bench)`, `@Derive(.Ord, .ToString)`, `@When(BuildTarget.OS == .Windows)`, `@file:When(...)`, `@Embed("file")`, `@Extern("sym", abi: "c")`.
+- **Machine-Readable CLI**: `lin check --format json`, `lin build --format json`, `lin test --format json`, `lin inspect --format json`, `lin targets --format json`, `lin doc --format llms`, `lin mcp`.
+
+## Module `src`
+Structured error types for `tilemap`.
+- `pub enum TilemapErrorKind { BadJson BadMap LimitExceeded }` — Classification of tilemap parsing and validation errors.
+- `pub fun TilemapErrorKind.ToString(self) -> String` — Returns the canonical lowercase name of this error kind.
+- `pub struct TilemapError { pub kind: TilemapErrorKind pub message: String }` — Structured error carrying a machine-matchable `kind` and human-readable `message`.
+- `pub fun TilemapError.New(kind: TilemapErrorKind, message: String) -> TilemapError` — Creates a new error with `kind` and `message`.
+- `pub fun TilemapError.BadJson(message: String) -> TilemapError` — Creates a `.BadJson` error.
+- `pub fun TilemapError.BadMap(message: String) -> TilemapError` — Creates a `.BadMap` error.
+- `pub fun TilemapError.LimitExceeded(message: String) -> TilemapError` — Creates a `.LimitExceeded` error.
+- `pub fun TilemapError.ToString(self) -> String` — Formats this error as `message`, or as the kind name when `message` is empty.
+- `pub struct TileMap { pub width: I64 pub height: I64 pub tileWidth: I64 pub tileHeight: I64 pub backgroundColor: String /* private fields */ }` — Parsed orthogonal tilemap supporting tile lookup, collision checks, object lookup,
+- `pub fun TileMap.Parse(src: String) -> Result[TileMap,TilemapError]` — Parses an orthogonal Tiled JSON document using `TilemapLimits.Default()`.
+- `pub fun TileMap.ParseWithLimits(src: String, limits: TilemapLimits) -> Result[TileMap,TilemapError]` — Parses an orthogonal Tiled JSON document enforcing custom safety `limits`.
+- `pub fun TileMap.LayerCount(self) -> I64` — Returns the number of parsed tile layers.
+- `pub fun TileMap.ObjectCount(self) -> I64` — Returns the number of parsed objects across all object groups.
+- `pub fun TileMap.Tilesets(self) -> Slice[TilesetRef]` — Returns a read-only view of all parsed tilesets.
+- `pub fun TileMap.Property(self, key: String) -> Option[PropertyValue]` — Returns a read-only view of map-level custom properties.
+- `pub fun TileMap.LayerIndex(self, layer: String) -> Option[I64]` — Returns the tile layer index for `layer`, or `.None` when not found.
+- `pub fun TileMap.LayerAt(self, index: I64) -> Option[TileLayer]` — Returns the tile layer at `index`, or `.None` when out of bounds.
+- `pub fun TileMap.TileAt(self, layer: String, tx: I64, ty: I64) -> I64` — Returns the raw GID (including flip flags) at `(tx, ty)` on the named `layer`.
+- `pub fun TileMap.TileAtIndex(self, layerIdx: I64, tx: I64, ty: I64) -> I64` — Returns the raw GID at `(tx, ty)` using a pre-resolved layer index (`0` if out of bounds).
+- `pub fun TileMap.IsSolid(self, tx: I64, ty: I64) -> Bool` — Returns `true` if `(tx, ty)` is marked solid by any collision layer or solid tileset GID.
+- `pub fun TileMap.Objects(self) -> Slice[MapObject]` — Returns a zero-copy read-only slice of all objects from all object layers.
+- `pub fun TileMap.ObjectsNamed(self, name: String) -> List[MapObject]` — Returns all objects whose `name` exactly matches `name` (in layer/document order).
+- `pub fun TileMap.ObjectsNamedInto(self, name: String, var dst: List[MapObject]) -> I64` — Appends all objects matching `name` into caller-provided `dst` and returns the count appended.
+- `pub fun TileMap.WorldToTile(self, wx: F64, wy: F64) -> TileCoord` — Converts world-space coordinates `(wx, wy)` to integer tile coordinates using floor division.
+- `pub fun TileMap.TileToWorld(self, tx: I64, ty: I64) -> WorldPos` — Converts integer tile coordinates `(tx, ty)` to world-space top-left pixel coordinates.
+- `pub fun TileMap.VisibleRange(self, camX: F64, camY: F64, viewW: F64, viewH: F64) -> TileRect` — Computes the clamped half-open tile range `[minTx, maxTx) x [minTy, maxTy)` intersecting
+- `pub const GID_MASK: I64` — Bit mask stripping Tiled's horizontal/vertical/diagonal flip flags from a 32-bit GID.
+- `pub const GID_FLIP_H: I64` — Tiled flip-horizontally flag bit (bit 31).
+- `pub const GID_FLIP_V: I64` — Tiled flip-vertically flag bit (bit 30).
+- `pub const GID_FLIP_D: I64` — Tiled flip-diagonally (anti-diagonal transpose) flag bit (bit 29).
+- `pub const GID_MAX_U32: I64` — Maximum valid unsigned 32-bit GID value accepted by the parser.
+- `pub struct TilemapLimits { pub maxWidth: I64 pub maxHeight: I64 pub maxLayers: I64 pub maxObjects: I64 pub maxTiles: I64 pub maxInputBytes: I64 pub maxJsonDepth: I64 }` — Pre-allocation safety limits enforced before allocating tile buffers or appending objects.
+- `pub fun TilemapLimits.Default() -> TilemapLimits` — Returns the default `TilemapLimits`.
+- `pub struct TileRect { pub minTx: I64 pub minTy: I64 pub maxTx: I64 pub maxTy: I64 }` — Half-open tile rectangle `[minTx, maxTx) x [minTy, maxTy)` produced by viewport culling.
+- `pub fun TileRect.IsEmpty(self) -> Bool` — Returns `true` when this rectangle contains zero tiles.
+- `pub fun TileRect.Width(self) -> I64` — Returns the number of tile columns covered (`0` when empty).
+- `pub fun TileRect.Height(self) -> I64` — Returns the number of tile rows covered (`0` when empty).
+- `pub struct TileCoord { pub tx: I64 pub ty: I64 }` — Integer tile coordinate.
+- `pub struct WorldPos { pub x: F64 pub y: F64 }` — Continuous world-space coordinate (top-left corner of a tile).
+- `pub enum PropertyValue { BoolVal(Bool) IntVal(I64) FloatVal(F64) StrVal(String) }` — Typed custom property value attached to a map, layer, object, or tileset tile.
+- `pub struct TileLayer { pub name: String pub width: I64 pub height: I64 pub visible: Bool pub opacity: F64 pub offsetX: I64 pub offsetY: I64 pub isSolid: Bool pub data: List[I64] pub properties: Map[String,PropertyValue] }` — Parsed Tiled tile layer stored as a flat row-major `List[I64]` of raw GIDs.
+- `pub fun TileLayer.TileAt(self, tx: I64, ty: I64) -> I64` — Returns the raw GID at `(tx, ty)`, or `0` when out of bounds.
+- `pub struct MapObject { pub id: I64 pub name: String pub className: String pub layerName: String pub x: F64 pub y: F64 pub width: F64 pub height: F64 pub rotation: F64 pub gid: I64 pub visible: Bool pub isPoint: Bool pub isEllipse: Bool pub properties: Map[String,PropertyValue] }` — Parsed Tiled object from an `"objectgroup"` layer.
+- `pub struct TilesetRef { pub firstGid: I64 pub name: String pub source: String pub tileWidth: I64 pub tileHeight: I64 pub tileCount: I64 pub columns: I64 }` — Metadata summary for a referenced Tiled tileset.
+- `pub fun StripGidFlags(rawGid: I64) -> I64` — Strips Tiled's horizontal/vertical/diagonal flip flag bits from a raw GID.
+- `pub fun IsFlippedH(rawGid: I64) -> Bool` — Returns `true` if `rawGid` has the horizontal flip flag set.
+- `pub fun IsFlippedV(rawGid: I64) -> Bool` — Returns `true` if `rawGid` has the vertical flip flag set.
+- `pub fun IsFlippedD(rawGid: I64) -> Bool` — Returns `true` if `rawGid` has the diagonal flip flag set.
+
