@@ -1,0 +1,120 @@
+//! Example: loading an orthogonal Tiled JSON level with collision checks,
+//! GID flip flags, object queries, and viewport culling.
+
+import tilemap
+
+fun DemoLevelJson() -> String {
+	"""
+		{
+			"orientation": "orthogonal",
+			"width": 8,
+			"height": 6,
+			"tilewidth": 16,
+			"tileheight": 16,
+			"backgroundcolor": "#1e293b",
+			"properties": [
+				{"name": "level_name", "type": "string", "value": "moss_cavern"},
+				{"name": "par_seconds", "type": "int", "value": 45}
+			],
+			"tilesets": [
+				{
+					"firstgid": 1,
+					"name": "dungeon",
+					"tilewidth": 16,
+					"tileheight": 16,
+					"tilecount": 16,
+					"columns": 4,
+					"tiles": [
+						{"id": 3, "properties": [{"name": "solid", "type": "bool", "value": true}]}
+					]
+				}
+			],
+			"layers": [
+				{
+					"type": "tilelayer",
+					"name": "ground",
+					"width": 8,
+					"height": 6,
+					"opacity": 1.0,
+					"visible": true,
+					"data": [
+						4, 4, 4, 4, 4, 4, 4, 4,
+						4, 1, 1, 2147483650, 1, 1, 1, 4,
+						4, 1, 1, 1, 1, 2, 1, 4,
+						4, 1, 4, 4, 1, 1, 1, 4,
+						4, 1, 1, 1, 1, 1, 1, 4,
+						4, 4, 4, 4, 4, 4, 4, 4
+					]
+				},
+				{
+					"type": "objectgroup",
+					"name": "entities",
+					"objects": [
+						{"id": 1, "name": "player", "class": "Hero", "x": 24, "y": 24, "width": 16, "height": 16, "point": true},
+						{"id": 2, "name": "coin", "type": "Pickup", "x": 48, "y": 24, "width": 12, "height": 12, "ellipse": true},
+						{"id": 3, "name": "coin", "type": "Pickup", "x": 80, "y": 40, "width": 12, "height": 12, "ellipse": true},
+						{"id": 4, "name": "door", "type": "Exit", "x": 96, "y": 64, "width": 16, "height": 16}
+					]
+				}
+			]
+		}
+		"""
+}
+
+fun RunLoader() -> Result[String, tilemap.TilemapError] {
+	let tm = try tilemap.TileMap.Parse(DemoLevelJson())
+
+	// Inspect custom map property.
+	let levelName = match tm.Property("level_name") {
+		.Some(v) => match v {
+			.StrVal(s) => s
+			_ => "unknown"
+		}
+		.None => "unknown"
+	}
+
+	// Verify GID flip decoding on tile (3, 1): 2147483650 = GID_FLIP_H | 2.
+	let raw = tm.TileAt("ground", 3, 1)
+	if tilemap.StripGidFlags(raw) != 2 || !tilemap.IsFlippedH(raw) || tilemap.IsFlippedV(raw) {
+		return .Err(tilemap.TilemapError.BadMap("unexpected flip flags"))
+	}
+
+	// Tileset tile id=3 with firstgid=1 => GID 4 is solid.
+	if !tm.IsSolid(0, 0) || !tm.IsSolid(2, 3) || tm.IsSolid(1, 1) {
+		return .Err(tilemap.TilemapError.BadMap("collision mismatch"))
+	}
+
+	// Query named objects.
+	let spawns = tm.ObjectsNamed("player")
+	if spawns.Len() != 1 {
+		return .Err(tilemap.TilemapError.BadMap("expected 1 player spawn"))
+	}
+	var coins: List[tilemap.MapObject] = []
+	let coinCount = tm.ObjectsNamedInto("coin", var coins)
+	if coinCount != 2 {
+		return .Err(tilemap.TilemapError.BadMap("expected 2 coins"))
+	}
+
+	// World <-> tile conversion and viewport culling.
+	let tc = tm.WorldToTile(spawns[0].x, spawns[0].y)
+	let wp = tm.TileToWorld(tc.tx, tc.ty)
+	let vis = tm.VisibleRange(16.0, 16.0, 64.0, 48.0)
+	if vis.IsEmpty() || vis.Width() != 4 || vis.Height() != 3 {
+		return .Err(tilemap.TilemapError.BadMap("unexpected viewport range"))
+	}
+
+	.Ok("level_loader ok: name=${levelName} size=${tm.width}x${tm.height} layers=${tm.LayerCount()} objects=${tm.ObjectCount()} coins=${coinCount} spawn=(${tc.tx},${tc.ty})@(${wp.x},${wp.y}) vis=${vis.Width()}x${vis.Height()}")
+}
+
+pub fun Main() -> I64 {
+	match RunLoader() {
+		.Ok(summary) => {
+			Println(summary)
+			0
+		}
+		.Err(e) => {
+			Println("level_loader error: " + e.ToString())
+			1
+		}
+	}
+}
