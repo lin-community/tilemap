@@ -4,16 +4,16 @@ import std.testing
 
 fun MakeBenchMapJson(w: I64, h: I64, numObjects: I64) -> String {
 	let sb = StringBuilder.WithCapacity(w * h * 8 + numObjects * 128 + 1024)
-	sb.Append("{\"orientation\":\"orthogonal\",\"width\":")
+	sb.Append(#"{"orientation":"orthogonal","width":"#)
 	sb.AppendI64(w)
-	sb.Append(",\"height\":")
+	sb.Append(#","height":"#)
 	sb.AppendI64(h)
-	sb.Append(",\"tilewidth\":16,\"tileheight\":16,\"layers\":[")
-	sb.Append("{\"type\":\"tilelayer\",\"name\":\"ground\",\"width\":")
+	sb.Append(#","tilewidth":16,"tileheight":16,"layers":["#)
+	sb.Append(#"{"type":"tilelayer","name":"ground","width":"#)
 	sb.AppendI64(w)
-	sb.Append(",\"height\":")
+	sb.Append(#","height":"#)
 	sb.AppendI64(h)
-	sb.Append(",\"data\":[")
+	sb.Append(#","data":["#)
 	let total = w * h
 	var i: I64 = 0
 	for i < total {
@@ -24,11 +24,11 @@ fun MakeBenchMapJson(w: I64, h: I64, numObjects: I64) -> String {
 		i += 1
 	}
 	sb.Append("]},")
-	sb.Append("{\"type\":\"tilelayer\",\"name\":\"collision\",\"visible\":false,\"width\":")
+	sb.Append(#"{"type":"tilelayer","name":"collision","visible":false,"width":"#)
 	sb.AppendI64(w)
-	sb.Append(",\"height\":")
+	sb.Append(#","height":"#)
 	sb.AppendI64(h)
-	sb.Append(",\"data\":[")
+	sb.Append(#","data":["#)
 	var y: I64 = 0
 	var first = true
 	for y < h {
@@ -48,7 +48,7 @@ fun MakeBenchMapJson(w: I64, h: I64, numObjects: I64) -> String {
 		y += 1
 	}
 	sb.Append("]},")
-	sb.Append("{\"type\":\"objectgroup\",\"name\":\"entities\",\"objects\":[")
+	sb.Append(#"{"type":"objectgroup","name":"entities","objects":["#)
 	i = 0
 	for i < numObjects {
 		if i > 0 {
@@ -61,15 +61,15 @@ fun MakeBenchMapJson(w: I64, h: I64, numObjects: I64) -> String {
 		} else {
 			"coin"
 		}
-		sb.Append("{\"id\":")
+		sb.Append(#"{"id":"#)
 		sb.AppendI64(i + 1)
-		sb.Append(",\"name\":\"")
+		sb.Append(#","name":""#)
 		sb.Append(kind)
-		sb.Append("\",\"x\":")
+		sb.Append(#"","x":"#)
 		sb.AppendI64(i % w * 16)
-		sb.Append(",\"y\":")
+		sb.Append(#","y":"#)
 		sb.AppendI64(i / w * 16)
-		sb.Append(",\"width\":16,\"height\":16}")
+		sb.Append(#","width":16,"height":16}"#)
 		i += 1
 	}
 	sb.Append("]}]}")
@@ -89,21 +89,21 @@ fun MustBenchParse(src: String) -> TileMap {
 fun BenchParseTilemap256(b: ^testing.Bench) {
 	let src = MakeBenchMapJson(256, 256, 256)
 	b.SetBytes(src.Len())
-	b.Iter(() => {
+	b.Iter { =>
 		match TileMap.Parse(src) {
 			.Ok(m) => b.Keep(m.width + m.ObjectCount())
 			.Err(_) => {
 				panic "unexpected parse error"
 			}
 		}
-	})
+	}
 }
 
 @Bench
 fun BenchTileAt10k(b: ^testing.Bench) {
 	let src = MakeBenchMapJson(256, 256, 64)
 	let tm = MustBenchParse(src)
-	b.Iter(() => {
+	b.Iter { =>
 		var sum: I64 = 0
 		var i: I64 = 0
 		for i < 10000 {
@@ -113,14 +113,14 @@ fun BenchTileAt10k(b: ^testing.Bench) {
 			i += 1
 		}
 		b.Keep(sum)
-	})
+	}
 }
 
 @Bench
 fun BenchVisibleRange(b: ^testing.Bench) {
 	let src = MakeBenchMapJson(256, 256, 64)
 	let tm = MustBenchParse(src)
-	b.Iter(() => {
+	b.Iter { =>
 		var acc: I64 = 0
 		var i: I64 = 0
 		for i < 1000 {
@@ -131,7 +131,7 @@ fun BenchVisibleRange(b: ^testing.Bench) {
 			i += 1
 		}
 		b.Keep(acc)
-	})
+	}
 }
 
 struct ObjBenchState {
@@ -155,5 +155,5 @@ fun BenchObjectsNamed(b: ^testing.Bench) {
 	let src = MakeBenchMapJson(256, 256, 512)
 	let tm = MustBenchParse(src)
 	let state = box ObjBenchState{ tm: tm; dst: [] }
-	b.Iter(() => { b.Keep(state.Run()) })
+	b.Iter { => b.Keep(state.Run()) }
 }

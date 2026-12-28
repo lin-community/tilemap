@@ -49,14 +49,18 @@ def TileRect {
 	/// Returns the number of tile columns covered (`0` when empty).
 	@NoGC
 	pub fun Width(self) -> I64 {
-		if self.IsEmpty() { return 0 }
+		if self.IsEmpty() {
+			return 0
+		}
 		self.maxTx - self.minTx
 	}
 
 	/// Returns the number of tile rows covered (`0` when empty).
 	@NoGC
 	pub fun Height(self) -> I64 {
-		if self.IsEmpty() { return 0 }
+		if self.IsEmpty() {
+			return 0
+		}
 		self.maxTy - self.minTy
 	}
 }
@@ -99,7 +103,9 @@ def TileLayer {
 	/// Returns the raw GID at `(tx, ty)`, or `0` when out of bounds.
 	@NoGC
 	pub fun TileAt(self, tx: I64, ty: I64) -> I64 {
-		if tx < 0 || ty < 0 || tx >= self.width || ty >= self.height { return 0 }
+		if tx < 0 || ty < 0 || tx >= self.width || ty >= self.height {
+			return 0
+		}
 		self.data[ty * self.width + tx]
 	}
 }
@@ -142,17 +148,17 @@ pub fun StripGidFlags(rawGid: I64) -> I64 {
 /// Returns `true` if `rawGid` has the horizontal flip flag set.
 @NoGC
 pub fun IsFlippedH(rawGid: I64) -> Bool {
-	rawGid & GID_FLIP_H != 0
+	(rawGid & GID_FLIP_H) != 0
 }
 
 /// Returns `true` if `rawGid` has the vertical flip flag set.
 @NoGC
 pub fun IsFlippedV(rawGid: I64) -> Bool {
-	rawGid & GID_FLIP_V != 0
+	(rawGid & GID_FLIP_V) != 0
 }
 
 /// Returns `true` if `rawGid` has the diagonal flip flag set.
 @NoGC
 pub fun IsFlippedD(rawGid: I64) -> Bool {
-	rawGid & GID_FLIP_D != 0
+	(rawGid & GID_FLIP_D) != 0
 }

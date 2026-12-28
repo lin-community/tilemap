@@ -5,7 +5,9 @@ import std.json
 
 fun ToLowerAscii(s: String) -> String {
 	let n = s.Len()
-	if n == 0 { return s }
+	if n == 0 {
+		return s
+	}
 	var needsLower = false
 	var i = 0
 	for i < n {
@@ -16,7 +18,9 @@ fun ToLowerAscii(s: String) -> String {
 		}
 		i += 1
 	}
-	if !needsLower { return s }
+	if !needsLower {
+		return s
+	}
 	let sb = StringBuilder.WithCapacity(n)
 	i = 0
 	for i < n {
@@ -36,21 +40,21 @@ fun IsSolidLayerName(name: String) -> Bool {
 	lower == "collision" || lower == "solid" || lower == "walls"
 }
 
-fun ExpectObj(v: json.JsonValue, ctx: String) -> Map[String, json.JsonValue] ! TilemapError {
+fun ExpectObj(v: json.Value, ctx: String) -> Map[String, json.Value] ! TilemapError {
 	match v {
 		.Obj(m) => .Ok(m)
 		_ => .Err(TilemapError.BadMap("expected JSON object for " + ctx))
 	}
 }
 
-fun ExpectArr(v: json.JsonValue, ctx: String) -> List[json.JsonValue] ! TilemapError {
+fun ExpectArr(v: json.Value, ctx: String) -> List[json.Value] ! TilemapError {
 	match v {
 		.Arr(a) => .Ok(a)
 		_ => .Err(TilemapError.BadMap("expected JSON array for " + ctx))
 	}
 }
 
-fun ReqInt(obj: Map[String, json.JsonValue], key: String, ctx: String) -> I64 ! TilemapError {
+fun ReqInt(obj: Map[String, json.Value], key: String, ctx: String) -> I64 ! TilemapError {
 	match obj.Get(key) {
 		.Some(v) => {
 			match v {
@@ -62,7 +66,7 @@ fun ReqInt(obj: Map[String, json.JsonValue], key: String, ctx: String) -> I64 ! 
 	}
 }
 
-fun OptInt(obj: Map[String, json.JsonValue], key: String, defVal: I64, ctx: String) -> I64 ! TilemapError {
+fun OptInt(obj: Map[String, json.Value], key: String, defVal: I64, ctx: String) -> I64 ! TilemapError {
 	match obj.Get(key) {
 		.Some(v) => {
 			match v {
@@ -74,7 +78,7 @@ fun OptInt(obj: Map[String, json.JsonValue], key: String, defVal: I64, ctx: Stri
 	}
 }
 
-fun OptNum(obj: Map[String, json.JsonValue], key: String, defVal: F64, ctx: String) -> F64 ! TilemapError {
+fun OptNum(obj: Map[String, json.Value], key: String, defVal: F64, ctx: String) -> F64 ! TilemapError {
 	match obj.Get(key) {
 		.Some(v) => {
 			match v {
@@ -92,7 +96,7 @@ fun OptNum(obj: Map[String, json.JsonValue], key: String, defVal: F64, ctx: Stri
 	}
 }
 
-fun OptBool(obj: Map[String, json.JsonValue], key: String, defVal: Bool, ctx: String) -> Bool ! TilemapError {
+fun OptBool(obj: Map[String, json.Value], key: String, defVal: Bool, ctx: String) -> Bool ! TilemapError {
 	match obj.Get(key) {
 		.Some(v) => {
 			match v {
@@ -104,7 +108,7 @@ fun OptBool(obj: Map[String, json.JsonValue], key: String, defVal: Bool, ctx: St
 	}
 }
 
-fun OptStr(obj: Map[String, json.JsonValue], key: String, defVal: String, ctx: String) -> String ! TilemapError {
+fun OptStr(obj: Map[String, json.Value], key: String, defVal: String, ctx: String) -> String ! TilemapError {
 	match obj.Get(key) {
 		.Some(v) => {
 			match v {
@@ -116,7 +120,7 @@ fun OptStr(obj: Map[String, json.JsonValue], key: String, defVal: String, ctx: S
 	}
 }
 
-fun ParseProperties(obj: Map[String, json.JsonValue], ctx: String) -> Map[String, PropertyValue] ! TilemapError {
+fun ParseProperties(obj: Map[String, json.Value], ctx: String) -> Map[String, PropertyValue] ! TilemapError {
 	let out: Map[String, PropertyValue] = [:]
 	let propsVal = match obj.Get("properties") {
 		.Some(v) => v
@@ -171,13 +175,15 @@ fun HasTrueBoolProp(props: Map[String, PropertyValue], key: String) -> Bool {
 }
 
 fun ValidateLimits(limits: TilemapLimits) -> Unit ! TilemapError {
-	if limits.maxWidth < 0 || limits.maxHeight < 0 || limits.maxLayers < 0 || limits.maxObjects < 0 || limits.maxTiles < 0 || limits.maxInputBytes < 0 || limits.maxJsonDepth < 0 {
+	if limits.maxWidth < 0 || limits.maxHeight < 0 || limits.maxLayers < 0 ||
+			limits.maxObjects < 0 || limits.maxTiles < 0 || limits.maxInputBytes < 0 ||
+			limits.maxJsonDepth < 0 {
 		return .Err(TilemapError.BadMap("TilemapLimits fields must be non-negative"))
 	}
 	.Ok(.())
 }
 
-fun ParseTilesets(root: Map[String, json.JsonValue], solidGids: Map[I64, Bool]) -> List[TilesetRef] ! TilemapError {
+fun ParseTilesets(root: Map[String, json.Value], solidGids: Map[I64, Bool]) -> List[TilesetRef] ! TilemapError {
 	let out: List[TilesetRef] = []
 	let tsVal = match root.Get("tilesets") {
 		.Some(v) => v
@@ -237,7 +243,13 @@ fun ParseTilesets(root: Map[String, json.JsonValue], solidGids: Map[I64, Bool]) 
 	.Ok(out)
 }
 
-fun ParseTileLayer(obj: Map[String, json.JsonValue], mapW: I64, mapH: I64, expectedLen: I64, ctx: String) -> TileLayer ! TilemapError {
+fun ParseTileLayer(
+	obj: Map[String, json.Value],
+	mapW: I64,
+	mapH: I64,
+	expectedLen: I64,
+	ctx: String,
+) -> TileLayer ! TilemapError {
 	let name = try OptStr(obj, "name", "", ctx)
 	let lw = try OptInt(obj, "width", mapW, ctx)
 	let lh = try OptInt(obj, "height", mapH, ctx)
@@ -294,7 +306,13 @@ fun ParseTileLayer(obj: Map[String, json.JsonValue], mapW: I64, mapH: I64, expec
 	})
 }
 
-fun ParseObjectGroup(obj: Map[String, json.JsonValue], limits: TilemapLimits, outObjs: List[MapObject], objsByName: Map[String, List[I64]], ctx: String) -> Unit ! TilemapError {
+fun ParseObjectGroup(
+	obj: Map[String, json.Value],
+	limits: TilemapLimits,
+	outObjs: List[MapObject],
+	objsByName: Map[String, List[I64]],
+	ctx: String,
+) -> Unit ! TilemapError {
 	let layerName = try OptStr(obj, "name", "", ctx)
 	let objsVal = match obj.Get("objects") {
 		.Some(v) => v
@@ -365,7 +383,7 @@ fun ParseTileMapJson(src: String, limits: TilemapLimits) -> TileMap ! TilemapErr
 	if src.Len() > limits.maxInputBytes {
 		return .Err(TilemapError.LimitExceeded("input size " + src.Len().ToString() + " exceeds maxInputBytes=" + limits.maxInputBytes.ToString()))
 	}
-	let parseOpts = json.ParseOptions{ allowDuplicateKeys: false; maxDepth: limits.maxJsonDepth }
+	let parseOpts = json.ParseConfig{ allowDuplicateKeys: false; maxDepth: limits.maxJsonDepth }
 	let doc = match json.ParseWith(src, parseOpts) {
 		.Ok(v) => v
 		.Err(e) => {
@@ -459,7 +477,7 @@ fun ParseTileMapJson(src: String, limits: TilemapLimits) -> TileMap ! TilemapErr
 	})
 }
 
-fun ReqIntOrType(obj: Map[String, json.JsonValue], ctx: String) -> String ! TilemapError {
+fun ReqIntOrType(obj: Map[String, json.Value], ctx: String) -> String ! TilemapError {
 	match obj.Get("type") {
 		.Some(v) => {
 			match v {

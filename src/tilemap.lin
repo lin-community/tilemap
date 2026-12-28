@@ -24,17 +24,29 @@ pub struct TileMap {
 
 @NoGC
 fun SafeFloorToI64(v: F64) -> I64 {
-	if math.IsNaN(v) { return 0 }
-	if v <= -MAX_EXACT_SAFE_COORD { return -4503599627370495 }
-	if v >= MAX_EXACT_SAFE_COORD { return 4503599627370495 }
+	if math.IsNaN(v) {
+		return 0
+	}
+	if v <= -MAX_EXACT_SAFE_COORD {
+		return -4503599627370495
+	}
+	if v >= MAX_EXACT_SAFE_COORD {
+		return 4503599627370495
+	}
 	math.Floor(v) as I64
 }
 
 @NoGC
 fun SafeCeilToI64(v: F64) -> I64 {
-	if math.IsNaN(v) { return 0 }
-	if v <= -MAX_EXACT_SAFE_COORD { return -4503599627370495 }
-	if v >= MAX_EXACT_SAFE_COORD { return 4503599627370495 }
+	if math.IsNaN(v) {
+		return 0
+	}
+	if v <= -MAX_EXACT_SAFE_COORD {
+		return -4503599627370495
+	}
+	if v >= MAX_EXACT_SAFE_COORD {
+		return 4503599627370495
+	}
 	math.Ceil(v) as I64
 }
 
@@ -81,7 +93,9 @@ def TileMap {
 	/// Returns the tile layer at `index`, or `.None` when out of bounds.
 	@NoGC
 	pub fun LayerAt(self, index: I64) -> ?TileLayer {
-		if index < 0 || index >= self.tileLayers.Len() { return .None }
+		if index < 0 || index >= self.tileLayers.Len() {
+			return .None
+		}
 		.Some(self.tileLayers[index])
 	}
 
@@ -89,7 +103,9 @@ def TileMap {
 	///
 	/// Returns `0` when the layer does not exist, the coordinate is out of bounds, or the cell is empty.
 	pub fun TileAt(self, layer: String, tx: I64, ty: I64) -> I64 {
-		if tx < 0 || ty < 0 || tx >= self.width || ty >= self.height { return 0 }
+		if tx < 0 || ty < 0 || tx >= self.width || ty >= self.height {
+			return 0
+		}
 		match self.tileLayerIndex.Get(layer) {
 			.Some(idx) => self.tileLayers[idx].data[ty * self.width + tx]
 			.None => 0
@@ -99,8 +115,12 @@ def TileMap {
 	/// Returns the raw GID at `(tx, ty)` using a pre-resolved layer index (`0` if out of bounds).
 	@NoGC
 	pub fun TileAtIndex(self, layerIdx: I64, tx: I64, ty: I64) -> I64 {
-		if tx < 0 || ty < 0 || tx >= self.width || ty >= self.height { return 0 }
-		if layerIdx < 0 || layerIdx >= self.tileLayers.Len() { return 0 }
+		if tx < 0 || ty < 0 || tx >= self.width || ty >= self.height {
+			return 0
+		}
+		if layerIdx < 0 || layerIdx >= self.tileLayers.Len() {
+			return 0
+		}
 		self.tileLayers[layerIdx].data[ty * self.width + tx]
 	}
 
@@ -111,19 +131,25 @@ def TileMap {
 	/// `solid = true` or `collidable = true`.
 	/// Out-of-bounds coordinates return `false`.
 	pub fun IsSolid(self, tx: I64, ty: I64) -> Bool {
-		if tx < 0 || ty < 0 || tx >= self.width || ty >= self.height { return false }
+		if tx < 0 || ty < 0 || tx >= self.width || ty >= self.height {
+			return false
+		}
 		let cell = ty * self.width + tx
 		var i = 0
 		for i < self.solidLayerIndices.Len() {
 			let lIdx = self.solidLayerIndices[i]
-			if self.tileLayers[lIdx].data[cell] != 0 { return true }
+			if self.tileLayers[lIdx].data[cell] != 0 {
+				return true
+			}
 			i += 1
 		}
 		if self.solidGids.Len() > 0 {
 			i = 0
 			for i < self.tileLayers.Len() {
 				let gid = StripGidFlags(self.tileLayers[i].data[cell])
-				if gid != 0 && self.solidGids.Has(gid) { return true }
+				if gid != 0 && self.solidGids.Has(gid) {
+					return true
+				}
 				i += 1
 			}
 		}
