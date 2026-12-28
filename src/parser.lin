@@ -433,9 +433,9 @@ fun ParseTileMapJson(src: String, limits: TilemapLimits) -> TileMap ! TilemapErr
 	if layersArr.Len() > limits.maxLayers {
 		return .Err(TilemapError.LimitExceeded("layer count " + layersArr.Len().ToString() + " exceeds maxLayers=" + limits.maxLayers.ToString()))
 	}
-	let tileLayers: List[TileLayer] = []
+	let tileLayers = List[TileLayer].WithCapacity(layersArr.Len())
 	let tileLayerIndex: Map[String, I64] = [:]
-	let solidLayerIndices: List[I64] = []
+	let solidLayerIndices = List[I64].WithCapacity(layersArr.Len())
 	let objects: List[MapObject] = []
 	let objectsByName: Map[String, List[I64]] = [:]
 	var i = 0
