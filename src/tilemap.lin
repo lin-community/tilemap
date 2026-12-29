@@ -61,6 +61,16 @@ def TileMap {
 		ParseTileMapJson(src, limits)
 	}
 
+	/// Parses an orthogonal Tiled `.tmx` XML document using `TilemapLimits.Default()`.
+	pub fun ParseTmx(src: String) -> TileMap ! TilemapError {
+		ParseTileMapTmx(src, TilemapLimits.Default())
+	}
+
+	/// Parses an orthogonal Tiled `.tmx` XML document enforcing custom safety `limits`.
+	pub fun ParseTmxWithLimits(src: String, limits: TilemapLimits) -> TileMap ! TilemapError {
+		ParseTileMapTmx(src, limits)
+	}
+
 	/// Returns the number of parsed tile layers.
 	@NoGC
 	pub fun LayerCount(self) -> I64 {

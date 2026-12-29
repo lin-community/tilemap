@@ -8,3 +8,4 @@ description_zh = "纯 Lin 零依赖、与渲染器无关的正交 Tiled JSON 瓦
 license = "Apache-2.0"
 
 [dependencies]
+"lin-community/gzip" = ">=0.3.1"
