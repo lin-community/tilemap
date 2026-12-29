@@ -419,6 +419,9 @@ fun ParseTileMapJson(src: String, limits: TilemapLimits) -> TileMap ! TilemapErr
 	if tileWidth <= 0 || tileHeight <= 0 {
 		return .Err(TilemapError.BadMap("tile dimensions must be positive"))
 	}
+	if width > 9223372036854775807 / tileWidth || height > 9223372036854775807 / tileHeight {
+		return .Err(TilemapError.LimitExceeded("map pixel dimensions overflow I64"))
+	}
 	let backgroundColor = try OptStr(root, "backgroundcolor", "", "map root")
 	let mapProps = try ParseProperties(root, "map root")
 	let solidGids: Map[I64, Bool] = [:]

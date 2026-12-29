@@ -593,6 +593,9 @@ fun DecodeTmxLayerData(dataNode: XmlNode, expectedLen: I64, ctx: String) -> List
 			if ch.tag != "tile" {
 				continue
 			}
+			if tiles.Len() >= expectedLen {
+				return .Err(TilemapError.BadMap("XML tile count exceeds expected " + expectedLen.ToString() + " in " + ctx))
+			}
 			let gid = try XmlOptInt(ch, "gid", 0, ctx + ".tile")
 			if gid < 0 || gid > GID_MAX_U32 {
 				return .Err(TilemapError.BadMap("invalid tile gid in " + ctx))
@@ -614,6 +617,9 @@ fun DecodeTmxLayerData(dataNode: XmlNode, expectedLen: I64, ctx: String) -> List
 			let tok = rawTok.Trim()
 			if tok.Len() == 0 {
 				continue
+			}
+			if tiles.Len() >= expectedLen {
+				return .Err(TilemapError.BadMap("CSV tile count exceeds expected " + expectedLen.ToString() + " in " + ctx))
 			}
 			let gid = try ParseXmlI64(tok, ctx + ".csv")
 			if gid < 0 || gid > GID_MAX_U32 {
@@ -718,6 +724,9 @@ pub fun ParseTileMapTmx(src: String, limits: TilemapLimits) -> TileMap ! Tilemap
 	let tileHeight = try XmlReqInt(root, "tileheight", "<map>")
 	if tileWidth <= 0 || tileHeight <= 0 {
 		return .Err(TilemapError.BadMap("tile dimensions must be positive"))
+	}
+	if width > 9223372036854775807 / tileWidth || height > 9223372036854775807 / tileHeight {
+		return .Err(TilemapError.LimitExceeded("map pixel dimensions overflow I64"))
 	}
 	let backgroundColor = root.Attr("backgroundcolor") ?? ""
 	let mapProps = try ParseXmlProperties(root, "<map>")

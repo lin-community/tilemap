@@ -175,4 +175,26 @@ fun TestTmxBase64RawZlibGzipAndBombGuard(t: ^testing.Test) {
 		.Ok(_) => t.Fail("mismatched XML closing tag must be rejected")
 		.Err(_) => {}
 	}
+
+	// Excess XML <tile> / CSV tokens and pixel-dimension I64 overflow must reject cleanly.
+	let excessXml = #"<map orientation="orthogonal" width="1" height="1" tilewidth="16" tileheight="16">"# + #"<layer name="a" width="1" height="1"><data><tile gid="1"/><tile gid="2"/></data></layer></map>"#
+	match TileMap.ParseTmx(excessXml) {
+		.Ok(_) => t.Fail("excess XML tiles must be rejected")
+		.Err(_) => {}
+	}
+	let excessCsv = #"<map orientation="orthogonal" width="1" height="1" tilewidth="16" tileheight="16">"# + #"<layer name="a" width="1" height="1"><data encoding="csv">1,2,3</data></layer></map>"#
+	match TileMap.ParseTmx(excessCsv) {
+		.Ok(_) => t.Fail("excess CSV tiles must be rejected")
+		.Err(_) => {}
+	}
+	let overflowTmx = #"<map orientation="orthogonal" width="2" height="1" tilewidth="5000000000000000000" tileheight="16">"# + #"<layer name="a" width="2" height="1"><data encoding="csv">1,2</data></layer></map>"#
+	match TileMap.ParseTmx(overflowTmx) {
+		.Ok(_) => t.Fail("TMX pixel-dimension overflow must be rejected")
+		.Err(e) => t.Assert(e.kind == .LimitExceeded, "expected LimitExceeded, got " + e.ToString())
+	}
+	let overflowJson = #"{"orientation":"orthogonal","width":2,"height":1,"tilewidth":5000000000000000000,"tileheight":16,"layers":[{"type":"tilelayer","name":"a","width":2,"height":1,"data":[1,2]}]}"#
+	match TileMap.Parse(overflowJson) {
+		.Ok(_) => t.Fail("JSON pixel-dimension overflow must be rejected")
+		.Err(e) => t.Assert(e.kind == .LimitExceeded, "expected LimitExceeded, got " + e.ToString())
+	}
 }
