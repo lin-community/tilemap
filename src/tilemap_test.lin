@@ -127,6 +127,7 @@ fun SampleMapJson() -> String {
 // ---------------------------------------------------------------------------
 
 @Test
+@When(BuildTarget.HAS_THREADS)
 fun TestConcurrentReadOnlyRace(t: ^testing.Test) {
 	let src = BuildSyntheticMapJson(256, 256, 256)
 	let tm = box MustParse(t, src)
@@ -738,4 +739,58 @@ fun TestStress256x256(t: ^testing.Test) {
 	t.Equal(tm.ObjectsNamed("spawn").Len(), 32)
 	t.Equal(tm.ObjectsNamed("chest").Len(), 32)
 	t.Equal(tm.ObjectsNamed("coin").Len(), 192)
+}
+
+@Test
+fun TestStreamingJsonEdgeCasesAndNonPow2Tiles(t: ^testing.Test) {
+	// Out-of-order root keys (layers before width/height), objects before layer name,
+	// escaped JSON strings (\u0041 + surrogate pair), unknown fields, and non-power-of-2 tile sizes (24x40).
+	let src = #"{"extra_meta":{"a":1,"b":[true,null,false]},"layers":[{"objects":[{"id":5,"name":"hero\u0021","x":24.5,"y":40.0}],"name":"actors","type":"objectgroup"},{"data":[1,2,3,4],"name":"ground","type":"tilelayer"}],"tilewidth":24,"tileheight":40,"height":2,"width":2,"properties":[{"name":"title","value":"Line1\nLine2"}]}"#
+	let tm = MustParse(t, src)
+	t.Equal(tm.width, 2)
+	t.Equal(tm.height, 2)
+	t.Equal(tm.tileWidth, 24)
+	t.Equal(tm.tileHeight, 40)
+	t.Equal(tm.TileAt("ground", 1, 1), 4)
+	let heroes = tm.ObjectsNamed("hero!")
+	t.Equal(heroes.Len(), 1)
+	t.Equal(heroes[0].layerName, "actors")
+	match tm.Property("title") {
+		.Some(v) => match v {
+			.StrVal(s) => t.Equal(s, "Line1\nLine2")
+			_ => t.Fail("expected StrVal")
+		}
+		.None => t.Fail("missing title property")
+	}
+	// Non-power-of-2 WorldToTile & VisibleRange exact division checks
+	let c = tm.WorldToTile(48.0, 80.0)
+	t.Equal(c.tx, 2)
+	t.Equal(c.ty, 2)
+	let vr = tm.VisibleRange(24.0, 0.0, 24.0, 40.0)
+	t.Equal(vr.minTx, 1)
+	t.Equal(vr.maxTx, 2)
+	t.Equal(vr.minTy, 0)
+	t.Equal(vr.maxTy, 1)
+
+	// Duplicate unknown key rejected with BadJson
+	ExpectErrKind(
+		t,
+		TileMap.Parse(#"{"x_unk":1,"x_unk":2,"width":1,"height":1,"tilewidth":16,"tileheight":16,"layers":[]}"#),
+		.BadJson,
+		"dup unknown key",
+	)
+	// Leading zero in data array rejected with BadJson
+	ExpectErrKind(
+		t,
+		TileMap.Parse(#"{"width":1,"height":1,"tilewidth":16,"tileheight":16,"layers":[{"type":"tilelayer","data":[01]}]}"#),
+		.BadJson,
+		"leading zero in data",
+	)
+	// Float in data array rejected with BadMap
+	ExpectErrKind(
+		t,
+		TileMap.Parse(#"{"width":1,"height":1,"tilewidth":16,"tileheight":16,"layers":[{"type":"tilelayer","data":[1.5]}]}"#),
+		.BadMap,
+		"float in data",
+	)
 }

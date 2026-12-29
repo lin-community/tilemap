@@ -5,7 +5,7 @@
 纯 Lin、与渲染器无关的正交 [Tiled](https://www.mapeditor.org/) JSON 与 `.tmx` XML 瓦片地图解析、碰撞/对象查询与视口裁剪库。
 
 - **纯 Lin 且跨平台可移植**：不导入 `std.net`、`std.fs`、`std.time` 或 `std.ffi`，可直编原生目标、`wasm32` 与 `js`；仅依赖纯 Lin `lin-community/gzip`（`>=0.3.1`）用于 `.tmx` 图层 zlib/gzip 解压。
-- **严格校验与分配前预算**：调用 `std.json.ParseWith`（强制 `allowDuplicateKeys: false` 与可配置 `maxDepth`），在分配图块数组和追加对象前完成 `TilemapLimits` 与防溢出校验。
+- **严格校验与流式零 DOM 解析（`0 unsafe`）**：严格执行 RFC 8259 JSON 规范（禁止重复键、可配置 `maxJsonDepth`、严格转义与数字校验），直接将图块数组流式写入 `List[I64]` 并在分配前完成 `TilemapLimits` 与防溢出校验。
 - **渲染器无关**：提供扁平数组图块层、GID 翻转标志辅助函数、碰撞判定、按名预索引的对象查询、世界↔瓦片坐标互转以及钳制到地图边界的半开区间 `VisibleRange` 视口裁剪。
 
 ## 安装
@@ -14,7 +14,7 @@
 
 ```toml
 [dependencies]
-"lin-community/tilemap" = "0.1.3"
+"lin-community/tilemap" = "0.1.5"
 ```
 
 ## 快速开始
@@ -88,20 +88,16 @@ fun Demo(jsonSrc: String) {
 
 ## 性能基准（Performance Baselines）
 
-在 `lin 0.20.2`（`aarch64-macos`）下运行以下命令实测：
+在 `Lin 0.22.0-rc.1`（Apple Silicon `aarch64-macos`）下运行 `lin bench --opt speed --samples 5 --time 300ms .` 实测（`0.1.4 -> 0.1.5`，`0 unsafe`）：
 
-```bash
-lin bench . --samples 5 --time 200ms
-```
+| 基准项 | 负载 | `0.1.4` 中位数 | `0.1.5` 中位数 | 加速比 | 吞吐 | B/op | allocs/op |
+| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `BenchParseTilemap256` | 解析 256×256 正交 JSON（2 个图块层 + 256 个对象） | `20.4 ms`（`7.3 MB / 2427a`） | `1.8 ms` | **11.3×** | `163.8 MB/s` | `1.2 MB` | `337` |
+| `BenchObjectsNamed` | 512 对象地图上 2 次预索引 `ObjectsNamedInto` 查询 | `1.7 us` | `269.0 ns` | **6.32×** | - | `0 B` | `0` |
+| `BenchTileAt10k` | 10,000 次 `TileAt("ground", tx, ty)` 查询 | `321.7 us` | `124.1 us` | **2.59×** | - | `0 B` | `0` |
+| `BenchVisibleRange` | 1,000 次 `VisibleRange` 视口裁剪（含负摄像机坐标） | `35.1 us` | `27.6 us` | **1.27×** | - | `0 B` | `0` |
 
-| 基准项 | 负载 | 中位数 | +/- | 吞吐 | B/op | allocs/op |
-| :--- | :--- | ---: | ---: | ---: | ---: | ---: |
-| `BenchParseTilemap256` | 解析 256×256 正交 JSON（2 个图块层 + 256 个对象） | `110.0 ms` | `8.8%` | `2.7 MB/s` | `7.3 MB` | `2685` |
-| `BenchTileAt10k` | 10,000 次 `TileAt("ground", tx, ty)` 查询 | `2.6 ms` | `26.3%` | - | `0 B` | `0` |
-| `BenchVisibleRange` | 1,000 次 `VisibleRange` 视口裁剪（含负摄像机坐标） | `323.0 us` | `11.3%` | - | `0 B` | `0` |
-| `BenchObjectsNamed` | 512 对象地图上 2 次预索引 `ObjectsNamedInto` 查询 | `10.3 us` | `21.5%` | - | `0 B` | `0` |
-
-> 说明：`BenchParseTilemap256` 严格复用 `std.json.ParseWith`（`allowDuplicateKeys: false`、`maxDepth: 128`），未跳过任何校验或使用 `unsafe`；所有查询与视口裁剪热路径均为 `0` 堆分配。
+> 说明：`BenchParseTilemap256` 使用严格 RFC 8259 零 DOM 流式解析器（`allowDuplicateKeys: false`、`maxDepth: 128`、`0 unsafe`），大幅消除中间 DOM 分配（`7.3 MB -> 1.2 MB`，`2427 -> 337` 次分配）；所有查询与视口裁剪热路径均为 `0` 堆分配。
 
 ## 开发与校验
 

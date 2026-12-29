@@ -5,7 +5,7 @@ English | [简体中文](README.zh-CN.md)
 Pure-Lin, renderer-agnostic orthogonal [Tiled](https://www.mapeditor.org/) JSON & `.tmx` XML tilemap parser, collision/object query engine, and viewport culler.
 
 - **Pure Lin & Portable**: Zero imports of `std.net`, `std.fs`, `std.time`, or `std.ffi` — compiles cleanly across native targets, `wasm32`, and `js`. Depends only on pure-Lin `lin-community/gzip` (`>=0.3.1`) for zlib/gzip `.tmx` layer decompression.
-- **Strict & Bounded Parsing**: Uses `std.json.ParseWith` (`allowDuplicateKeys: false`, configurable `maxDepth`) with pre-allocation `TilemapLimits` validation and overflow checks before allocating tile buffers or appending objects.
+- **Strict & Bounded Streaming Parsing (`0 unsafe`)**: Enforces RFC 8259 JSON compliance (`allowDuplicateKeys: false`, configurable `maxJsonDepth`, strict escapes/numbers) while streaming tile arrays directly into `List[I64]` with pre-allocation `TilemapLimits` validation and overflow checks.
 - **Renderer-Agnostic**: Provides flat row-major tile layers, GID flip flag helpers, collision checks, pre-indexed object lookups, world/tile coordinate conversions, and clamped half-open `VisibleRange` viewport culling.
 
 ## Installation
@@ -14,7 +14,7 @@ Add `tilemap` to your `lin.toml` (requires [Lin](https://github.com/linlang-dev/
 
 ```toml
 [dependencies]
-"lin-community/tilemap" = "0.1.3"
+"lin-community/tilemap" = "0.1.5"
 ```
 
 ## Quick Start
@@ -88,20 +88,16 @@ A tile cell `(tx, ty)` is considered solid (`IsSolid(tx, ty) == true`) when eith
 
 ## Performance Baselines
 
-Measured on `lin 0.20.2` (`aarch64-macos`) using:
+Measured on `Lin 0.22.0-rc.1` (Apple Silicon `aarch64-macos`) using `lin bench --opt speed --samples 5 --time 300ms .` (`0.1.4 -> 0.1.5`, `0 unsafe`):
 
-```bash
-lin bench . --samples 5 --time 200ms
-```
+| Benchmark | Workload | `0.1.4` Median | `0.1.5` Median | Speedup | Throughput | B/op | allocs/op |
+| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `BenchParseTilemap256` | Parse 256×256 orthogonal JSON (2 tile layers + 256 objects) | `20.4 ms` (`7.3 MB / 2427a`) | `1.8 ms` | **11.3×** | `163.8 MB/s` | `1.2 MB` | `337` |
+| `BenchObjectsNamed` | 2 pre-indexed `ObjectsNamedInto` calls on 512 objects | `1.7 us` | `269.0 ns` | **6.32×** | - | `0 B` | `0` |
+| `BenchTileAt10k` | 10,000 `TileAt("ground", tx, ty)` lookups | `321.7 us` | `124.1 us` | **2.59×** | - | `0 B` | `0` |
+| `BenchVisibleRange` | 1,000 `VisibleRange` culls (incl. negative cameras) | `35.1 us` | `27.6 us` | **1.27×** | - | `0 B` | `0` |
 
-| Benchmark | Workload | Median | +/- | Throughput | B/op | allocs/op |
-| :--- | :--- | ---: | ---: | ---: | ---: | ---: |
-| `BenchParseTilemap256` | Parse 256×256 orthogonal JSON (2 tile layers + 256 objects) | `110.0 ms` | `8.8%` | `2.7 MB/s` | `7.3 MB` | `2685` |
-| `BenchTileAt10k` | 10,000 `TileAt("ground", tx, ty)` lookups | `2.6 ms` | `26.3%` | - | `0 B` | `0` |
-| `BenchVisibleRange` | 1,000 `VisibleRange` culls (incl. negative cameras) | `323.0 us` | `11.3%` | - | `0 B` | `0` |
-| `BenchObjectsNamed` | 2 pre-indexed `ObjectsNamedInto` calls on 512 objects | `10.3 us` | `21.5%` | - | `0 B` | `0` |
-
-> Note: `BenchParseTilemap256` delegates strictly to `std.json.ParseWith` (`allowDuplicateKeys: false`, `maxDepth: 128`) without bypassing validation or using `unsafe`; all query and culling hot paths run with `0` heap allocations.
+> Note: `BenchParseTilemap256` runs our strict zero-DOM RFC 8259 streaming parser (`allowDuplicateKeys: false`, `maxDepth: 128`, `0 unsafe`), eliminating intermediate DOM allocations (`7.3 MB -> 1.2 MB`, `2427 -> 337` allocs); all query and culling hot paths run with `0` heap allocations.
 
 ## Development & Verification
 

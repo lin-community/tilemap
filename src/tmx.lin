@@ -507,47 +507,69 @@ fun ParseXmlProperties(node: XmlNode, ctx: String) -> Map[String, PropertyValue]
 	.Ok(out)
 }
 
+const B64_DECODE_LUT: Array[I8, 128] = [
+	-1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8,
+	-1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8,
+	-1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, 62i8, -1i8, -1i8, -1i8, 63i8,
+	52i8, 53i8, 54i8, 55i8, 56i8, 57i8, 58i8, 59i8, 60i8, 61i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8,
+	-1i8, 0i8, 1i8, 2i8, 3i8, 4i8, 5i8, 6i8, 7i8, 8i8, 9i8, 10i8, 11i8, 12i8, 13i8, 14i8, 15i8,
+	16i8, 17i8, 18i8, 19i8, 20i8, 21i8, 22i8, 23i8, 24i8, 25i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8,
+	26i8, 27i8, 28i8, 29i8, 30i8, 31i8, 32i8, 33i8, 34i8, 35i8, 36i8, 37i8, 38i8, 39i8, 40i8, 41i8,
+	42i8, 43i8, 44i8, 45i8, 46i8, 47i8, 48i8, 49i8, 50i8, 51i8, -1i8, -1i8, -1i8, -1i8, -1i8,
+]
+
+@Inline
+@NoGC
 fun Base64Val(b: U8) -> I64 {
-	if b >= b'A' && b <= b'Z' {
-		return (b - b'A') as I64
+	if b >= 128u8 {
+		return -1
 	}
-	if b >= b'a' && b <= b'z' {
-		return (b - b'a' + 26u8) as I64
-	}
-	if b >= b'0' && b <= b'9' {
-		return (b - b'0' + 52u8) as I64
-	}
-	if b == b'+' {
-		return 62
-	}
-	if b == b'/' {
-		return 63
-	}
-	-1
+	B64_DECODE_LUT[b as I64] as I64
 }
 
 fun DecodeBase64Strict(src: String) -> List[U8] ! TilemapError {
 	let bytes = src.Bytes()
-	let clean = List[U8].WithCapacity(bytes.Len())
-	for b in bytes {
-		if !XmlIsWs(b) {
-			clean.Push(b)
-		}
-	}
-	let n = clean.Len()
-	if n == 0 {
-		return .Ok([])
-	}
-	if n % 4 != 0 {
-		return .Err(TilemapError.BadMap("bad base64 layer data: length not a multiple of 4"))
-	}
-	let out = List[U8].WithCapacity(n / 4 * 3)
+	let n = bytes.Len()
+	let out = List[U8].WithCapacity(n / 4 * 3 + 3)
 	var i = 0
-	for i < n {
-		let c0 = clean[i]
-		let c1 = clean[i + 1]
-		let c2 = clean[i + 2]
-		let c3 = clean[i + 3]
+	var padDone = false
+	for true {
+		for i < n && XmlIsWs(bytes[i]) {
+			i += 1
+		}
+		if i >= n {
+			break
+		}
+		if padDone {
+			return .Err(TilemapError.BadMap("bad base64 layer data: invalid padding"))
+		}
+		let c0 = bytes[i]
+		i += 1
+		for i < n && XmlIsWs(bytes[i]) {
+			i += 1
+		}
+		if i >= n {
+			return .Err(TilemapError.BadMap("bad base64 layer data: length not a multiple of 4"))
+		}
+		let c1 = bytes[i]
+		i += 1
+		for i < n && XmlIsWs(bytes[i]) {
+			i += 1
+		}
+		if i >= n {
+			return .Err(TilemapError.BadMap("bad base64 layer data: length not a multiple of 4"))
+		}
+		let c2 = bytes[i]
+		i += 1
+		for i < n && XmlIsWs(bytes[i]) {
+			i += 1
+		}
+		if i >= n {
+			return .Err(TilemapError.BadMap("bad base64 layer data: length not a multiple of 4"))
+		}
+		let c3 = bytes[i]
+		i += 1
+
 		let v0 = Base64Val(c0)
 		let v1 = Base64Val(c1)
 		if v0 < 0 || v1 < 0 {
@@ -555,10 +577,11 @@ fun DecodeBase64Strict(src: String) -> List[U8] ! TilemapError {
 		}
 		out.Push(((v0 << 2) | (v1 >> 4)) as U8)
 		if c2 == b'=' {
-			if c3 != b'=' || i + 4 != n {
+			if c3 != b'=' {
 				return .Err(TilemapError.BadMap("bad base64 layer data: invalid padding"))
 			}
-			break
+			padDone = true
+			continue
 		}
 		let v2 = Base64Val(c2)
 		if v2 < 0 {
@@ -566,17 +589,14 @@ fun DecodeBase64Strict(src: String) -> List[U8] ! TilemapError {
 		}
 		out.Push((((v1 & 0x0F) << 4) | (v2 >> 2)) as U8)
 		if c3 == b'=' {
-			if i + 4 != n {
-				return .Err(TilemapError.BadMap("bad base64 layer data: invalid padding"))
-			}
-			break
+			padDone = true
+			continue
 		}
 		let v3 = Base64Val(c3)
 		if v3 < 0 {
 			return .Err(TilemapError.BadMap("bad base64 layer data: invalid character"))
 		}
 		out.Push((((v2 & 0x03) << 6) | v3) as U8)
-		i += 4
 	}
 	.Ok(out)
 }
@@ -612,18 +632,44 @@ fun DecodeTmxLayerData(dataNode: XmlNode, expectedLen: I64, ctx: String) -> List
 			return .Err(TilemapError.BadMap("compression not supported for CSV encoding in " + ctx))
 		}
 		let tiles = List[I64].WithCapacity(expectedLen)
-		let parts = dataNode.text.Split(",")
-		for rawTok in parts {
-			let tok = rawTok.Trim()
-			if tok.Len() == 0 {
-				continue
+		let bytes = dataNode.text.Bytes()
+		let n = bytes.Len()
+		var p = 0
+		for p < n {
+			for p < n && (XmlIsWs(bytes[p]) || bytes[p] == b',') {
+				p += 1
+			}
+			if p >= n {
+				break
 			}
 			if tiles.Len() >= expectedLen {
 				return .Err(TilemapError.BadMap("CSV tile count exceeds expected " + expectedLen.ToString() + " in " + ctx))
 			}
-			let gid = try ParseXmlI64(tok, ctx + ".csv")
-			if gid < 0 || gid > GID_MAX_U32 {
+			if bytes[p] == b'-' {
 				return .Err(TilemapError.BadMap("invalid CSV tile gid in " + ctx))
+			}
+			if bytes[p] == b'+' {
+				p += 1
+			}
+			if p >= n || bytes[p] < b'0' || bytes[p] > b'9' {
+				return .Err(TilemapError.BadMap("invalid CSV tile gid in " + ctx))
+			}
+			var gid: I64 = 0
+			for p < n && bytes[p] >= b'0' && bytes[p] <= b'9' {
+				gid = gid * 10 + (bytes[p] - b'0') as I64
+				if gid > GID_MAX_U32 {
+					return .Err(TilemapError.BadMap("invalid CSV tile gid in " + ctx))
+				}
+				p += 1
+			}
+			for p < n && XmlIsWs(bytes[p]) {
+				p += 1
+			}
+			if p < n && bytes[p] != b',' {
+				return .Err(TilemapError.BadMap("invalid CSV tile gid in " + ctx))
+			}
+			if p < n && bytes[p] == b',' {
+				p += 1
 			}
 			tiles.Push(gid)
 		}
@@ -733,10 +779,12 @@ pub fun ParseTileMapTmx(src: String, limits: TilemapLimits) -> TileMap ! Tilemap
 	let solidGids: Map[I64, Bool] = [:]
 	let tilesets: List[TilesetRef] = []
 	let tileLayers: List[TileLayer] = []
+	let layerNames: List[String] = []
+	let layerData: List[List[I64]] = []
 	let tileLayerIndex: Map[String, I64] = [:]
 	let solidLayerIndices: List[I64] = []
 	let objects: List[MapObject] = []
-	let objectsByName: Map[String, List[I64]] = [:]
+	let objectsByName: Map[String, List[MapObject]] = [:]
 	var layerCount: I64 = 0
 
 	for ch in root.children {
@@ -811,6 +859,8 @@ pub fun ParseTileMapTmx(src: String, limits: TilemapLimits) -> TileMap ! Tilemap
 			if isSolid {
 				solidLayerIndices.Push(idx)
 			}
+			layerNames.Push(name)
+			layerData.Push(tiles)
 			tileLayers.Push(TileLayer{
 				name: name
 				width: width
@@ -860,8 +910,7 @@ pub fun ParseTileMapTmx(src: String, limits: TilemapLimits) -> TileMap ! Tilemap
 					}
 				}
 				let oProps = try ParseXmlProperties(oNode, oCtx)
-				let idx = objects.Len()
-				objects.Push(MapObject{
+				let obj = MapObject{
 					id: id
 					name: oName
 					className: className
@@ -876,11 +925,12 @@ pub fun ParseTileMapTmx(src: String, limits: TilemapLimits) -> TileMap ! Tilemap
 					isPoint: isPoint
 					isEllipse: isEllipse
 					properties: oProps
-				})
+				}
+				objects.Push(obj)
 				if oName.Len() > 0 {
 					match objectsByName.Get(oName) {
-						.Some(indices) => indices.Push(idx)
-						.None => objectsByName.Set(oName, [idx])
+						.Some(list) => list.Push(obj)
+						.None => objectsByName.Set(oName, [obj])
 					}
 				}
 			}
@@ -893,7 +943,13 @@ pub fun ParseTileMapTmx(src: String, limits: TilemapLimits) -> TileMap ! Tilemap
 		tileWidth: tileWidth
 		tileHeight: tileHeight
 		backgroundColor: backgroundColor
+		invTileW: 1.0 / tileWidth as F64
+		invTileH: 1.0 / tileHeight as F64
+		pow2TileW: IsPowerOfTwoI64(tileWidth)
+		pow2TileH: IsPowerOfTwoI64(tileHeight)
 		tileLayers: tileLayers
+		layerNames: layerNames
+		layerData: layerData
 		tileLayerIndex: tileLayerIndex
 		solidLayerIndices: solidLayerIndices
 		solidGids: solidGids
