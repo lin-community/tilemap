@@ -1,18 +1,20 @@
 # tilemap
 
-纯 Lin、零依赖、与渲染器无关的正交 [Tiled](https://www.mapeditor.org/) JSON 瓦片地图解析、碰撞/对象查询与视口裁剪库。
+[English](README.md) | 简体中文
 
-- **纯 Lin 且跨平台可移植**：零外部依赖，不导入 `std.net`、`std.fs`、`std.time` 或 `std.ffi`，可直编原生目标、`wasm32` 与 `js`。
+纯 Lin、与渲染器无关的正交 [Tiled](https://www.mapeditor.org/) JSON 与 `.tmx` XML 瓦片地图解析、碰撞/对象查询与视口裁剪库。
+
+- **纯 Lin 且跨平台可移植**：不导入 `std.net`、`std.fs`、`std.time` 或 `std.ffi`，可直编原生目标、`wasm32` 与 `js`；仅依赖纯 Lin `lin-community/gzip`（`>=0.3.1`）用于 `.tmx` 图层 zlib/gzip 解压。
 - **严格校验与分配前预算**：调用 `std.json.ParseWith`（强制 `allowDuplicateKeys: false` 与可配置 `maxDepth`），在分配图块数组和追加对象前完成 `TilemapLimits` 与防溢出校验。
 - **渲染器无关**：提供扁平数组图块层、GID 翻转标志辅助函数、碰撞判定、按名预索引的对象查询、世界↔瓦片坐标互转以及钳制到地图边界的半开区间 `VisibleRange` 视口裁剪。
 
 ## 安装
 
-在 `lin.toml` 中添加依赖（需要 [Lin](https://github.com/linlang-dev/lin) `>= 0.20.0`）：
+在 `lin.toml` 中添加依赖（需要 [Lin](https://github.com/linlang-dev/lin) `>= 0.22.0`）：
 
 ```toml
 [dependencies]
-tilemap = { pkg = "lin-community/tilemap", version = ">=0.1.0" }
+"lin-community/tilemap" = "0.1.3"
 ```
 
 ## 快速开始
@@ -70,6 +72,7 @@ fun Demo(jsonSrc: String) {
 | `PropertyValue` | 自定义属性枚举：`BoolVal`、`IntVal`、`FloatVal`、`StrVal` |
 | `TileMap.Parse(src)` | 使用 `TilemapLimits.Default()` 解析正交 Tiled JSON |
 | `TileMap.ParseWithLimits(src, limits)` | 使用自定义安全预算解析正交 Tiled JSON |
+| `TileMap.ParseTmx(src)` / `TileMap.ParseTmxWithLimits(src, limits)` | 解析正交 Tiled `.tmx` XML（支持 CSV、XML `<tile>` 与基于 `lin-community/gzip` 的 base64 raw/zlib/gzip 图层，含解压炸弹与嵌套深度防护，`src/tmx.lin`） |
 | `TileAt(layer, tx, ty)` / `TileAtIndex(idx, tx, ty)` | 返回原始 GID（含翻转位）；空图块、越界或层不存在返回 `0` |
 | `IsSolid(tx, ty)` | 查询 `(tx, ty)` 是否可碰撞（越界返回 `false`） |
 | `Objects()` / `ObjectsNamed(name)` / `ObjectsNamedInto(name, var dst)` | 零拷贝只读对象切片及按名预索引查询 |
@@ -112,10 +115,10 @@ lin bench . --samples 5 --time 200ms
 
 ## 已知限制（Known Limitations）
 
-- 仅支持**正交（orthogonal）** Tiled JSON 子集，不覆盖完整 Tiled 规范。
-- 不支持 TMX XML、等距/交错/六边形地图、无限分块地图（infinite chunked maps）以及 `group` / `imagelayer` 图层。
-- 图块层 `data` 必须为无符号 32 位整数 JSON 数组（`encoding` 省略或为 `"csv"`）；`base64` / `zlib` / `gzip` / `zstd` 压缩数据会返回 `.BadMap`。
-- 不负责渲染绘制或文件读取；调用方需自行加载 JSON 字符串后传入 `TileMap.Parse`。
+- 支持**正交（orthogonal）** Tiled JSON 与 `.tmx` XML 子集，不覆盖完整 Tiled 规范。
+- 不支持等距/交错/六边形地图、无限分块地图（infinite chunked maps）以及 `group` / `imagelayer` 图层。
+- JSON 图块层 `data` 需为无符号 32 位整数数组（`encoding` 省略或为 `"csv"`）；`.tmx` XML 图层额外支持 XML `<tile>` 元素以及 `base64`（`raw`/`zlib`/`gzip` 压缩，不支持 `zstd`）。
+- 不负责渲染绘制或文件读取；调用方需自行加载地图文本后传入 `TileMap.Parse` 或 `TileMap.ParseTmx`。
 
 ## 许可证
 

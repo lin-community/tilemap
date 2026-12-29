@@ -1,18 +1,20 @@
 # tilemap
 
-Pure-Lin, zero-dependency, renderer-agnostic orthogonal [Tiled](https://www.mapeditor.org/) JSON tilemap parser, collision/object query engine, and viewport culler.
+English | [简体中文](README.zh-CN.md)
 
-- **Pure Lin & Portable**: Zero external dependencies and zero imports of `std.net`, `std.fs`, `std.time`, or `std.ffi` — compiles cleanly across native targets, `wasm32`, and `js`.
+Pure-Lin, renderer-agnostic orthogonal [Tiled](https://www.mapeditor.org/) JSON & `.tmx` XML tilemap parser, collision/object query engine, and viewport culler.
+
+- **Pure Lin & Portable**: Zero imports of `std.net`, `std.fs`, `std.time`, or `std.ffi` — compiles cleanly across native targets, `wasm32`, and `js`. Depends only on pure-Lin `lin-community/gzip` (`>=0.3.1`) for zlib/gzip `.tmx` layer decompression.
 - **Strict & Bounded Parsing**: Uses `std.json.ParseWith` (`allowDuplicateKeys: false`, configurable `maxDepth`) with pre-allocation `TilemapLimits` validation and overflow checks before allocating tile buffers or appending objects.
 - **Renderer-Agnostic**: Provides flat row-major tile layers, GID flip flag helpers, collision checks, pre-indexed object lookups, world/tile coordinate conversions, and clamped half-open `VisibleRange` viewport culling.
 
 ## Installation
 
-Add `tilemap` to your `lin.toml` (requires [Lin](https://github.com/linlang-dev/lin) `>= 0.20.0`):
+Add `tilemap` to your `lin.toml` (requires [Lin](https://github.com/linlang-dev/lin) `>= 0.22.0`):
 
 ```toml
 [dependencies]
-tilemap = { pkg = "lin-community/tilemap", version = ">=0.1.0" }
+"lin-community/tilemap" = "0.1.3"
 ```
 
 ## Quick Start
@@ -70,6 +72,7 @@ fun Demo(jsonSrc: String) {
 | `PropertyValue` | Custom property union: `BoolVal`, `IntVal`, `FloatVal`, `StrVal` |
 | `TileMap.Parse(src)` | Parses orthogonal Tiled JSON with `TilemapLimits.Default()` |
 | `TileMap.ParseWithLimits(src, limits)` | Parses orthogonal Tiled JSON with custom safety budgets |
+| `TileMap.ParseTmx(src)` / `TileMap.ParseTmxWithLimits(src, limits)` | Parses orthogonal Tiled `.tmx` XML (CSV, XML `<tile>`, and base64 raw/zlib/gzip layers via `lin-community/gzip`) with decompression-bomb and nesting-depth guards (`src/tmx.lin`) |
 | `TileAt(layer, tx, ty)` / `TileAtIndex(idx, tx, ty)` | Returns raw GID (including flip flags), or `0` if empty/OOB/missing |
 | `IsSolid(tx, ty)` | Returns `true` if cell is solid via collision layer or solid tileset GID (`false` when OOB) |
 | `Objects()` / `ObjectsNamed(name)` / `ObjectsNamedInto(name, var dst)` | Zero-copy slice of all objects or O(matches) pre-indexed lookup by name |
@@ -112,10 +115,10 @@ lin bench . --samples 5 --time 200ms
 
 ## Known Limitations
 
-- Supports only the **orthogonal** Tiled JSON subset (not the full Tiled specification).
-- Does **not** support TMX XML, isometric/staggered/hexagonal orientations, infinite chunked maps, or `group` / `imagelayer` layers.
-- Tile layer `data` must be a JSON array of unsigned 32-bit integer GIDs (`encoding` omitted or `"csv"`); `base64` / `zlib` / `gzip` / `zstd` compressed layers are rejected with `.BadMap`.
-- Performs no rendering or file loading; callers load JSON bytes using their host environment and pass the string to `TileMap.Parse`.
+- Supports the **orthogonal** Tiled JSON and `.tmx` XML subsets (not the full Tiled specification).
+- Does **not** support isometric/staggered/hexagonal orientations, infinite chunked maps, or `group` / `imagelayer` layers.
+- JSON tile layer `data` expects an unsigned 32-bit integer array (`encoding` omitted or `"csv"`); `.tmx` XML layers additionally support XML `<tile>` elements and `base64` with `raw`, `zlib`, or `gzip` compression (`zstd` is rejected).
+- Performs no rendering or file loading; callers load map bytes using their host environment and pass the string to `TileMap.Parse` or `TileMap.ParseTmx`.
 
 ## License
 
