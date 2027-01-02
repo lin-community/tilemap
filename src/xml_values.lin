@@ -1,0 +1,175 @@
+//! XML numeric parsers, typed attribute helpers, and `<properties>` decoding for `.tmx`.
+
+import core.math
+import std.strings
+
+fun ParseXmlI64(s: String, ctx: String) -> I64 ! TilemapError {
+	let t = s.Trim()
+	if t.Len() == 0 {
+		return .Err(TilemapError.BadMap("expected integer in " + ctx))
+	}
+	var i = 0
+	var neg = false
+	if t.ByteAt(0) == b'-' {
+		neg = true
+		i = 1
+	} else if t.ByteAt(0) == b'+' {
+		i = 1
+	}
+	if i >= t.Len() {
+		return .Err(TilemapError.BadMap("invalid integer '" + t + "' in " + ctx))
+	}
+	var acc: I64 = 0
+	for i < t.Len() {
+		let b = t.ByteAt(i)
+		if b < b'0' || b > b'9' {
+			return .Err(TilemapError.BadMap("invalid integer '" + t + "' in " + ctx))
+		}
+		let d = (b - b'0') as I64
+		if acc > I64_MAX_DIV10 || (acc == I64_MAX_DIV10 && d > 7) {
+			return .Err(TilemapError.BadMap("integer overflow in " + ctx))
+		}
+		acc = acc * 10 + d
+		i += 1
+	}
+	if neg { .Ok(-acc) } else { .Ok(acc) }
+}
+
+fun ParseXmlF64(s: String, ctx: String) -> F64 ! TilemapError {
+	let t = s.Trim()
+	let n = t.Len()
+	if n == 0 {
+		return .Err(TilemapError.BadMap("invalid float '' in " + ctx))
+	}
+	var i = 0
+	var neg = false
+	if t.ByteAt(0) == b'-' {
+		neg = true
+		i = 1
+	} else if t.ByteAt(0) == b'+' {
+		i = 1
+	}
+	var intPart: F64 = 0.0
+	var digits: I64 = 0
+	for i < n && t.ByteAt(i) >= b'0' && t.ByteAt(i) <= b'9' {
+		intPart = intPart * 10.0 + (t.ByteAt(i) - b'0') as F64
+		digits += 1
+		i += 1
+	}
+	var fracPart: F64 = 0.0
+	var fracScale: F64 = 1.0
+	if i < n && t.ByteAt(i) == b'.' {
+		i += 1
+		for i < n && t.ByteAt(i) >= b'0' && t.ByteAt(i) <= b'9' {
+			fracPart = fracPart * 10.0 + (t.ByteAt(i) - b'0') as F64
+			fracScale = fracScale * 10.0
+			digits += 1
+			i += 1
+		}
+	}
+	if digits == 0 {
+		return .Err(TilemapError.BadMap("invalid float '" + t + "' in " + ctx))
+	}
+	var val = intPart + fracPart / fracScale
+	if i < n && (t.ByteAt(i) == b'e' || t.ByteAt(i) == b'E') {
+		i += 1
+		var expNeg = false
+		if i < n && t.ByteAt(i) == b'-' {
+			expNeg = true
+			i += 1
+		} else if i < n && t.ByteAt(i) == b'+' {
+			i += 1
+		}
+		var expDigits: I64 = 0
+		var expVal: I64 = 0
+		for i < n && t.ByteAt(i) >= b'0' && t.ByteAt(i) <= b'9' {
+			if expVal < 10000 {
+				expVal = expVal * 10 + (t.ByteAt(i) - b'0') as I64
+			}
+			expDigits += 1
+			i += 1
+		}
+		if expDigits == 0 {
+			return .Err(TilemapError.BadMap("invalid float exponent '" + t + "' in " + ctx))
+		}
+		if expVal > 308 {
+			return .Err(TilemapError.BadMap("float exponent out of range in " + ctx))
+		}
+		var pow = 1.0
+		var ei: I64 = 0
+		for ei < expVal {
+			pow = pow * 10.0
+			ei += 1
+		}
+		val = if expNeg { val / pow } else { val * pow }
+	}
+	if i != n || !math.IsFinite(val) {
+		return .Err(TilemapError.BadMap("invalid float '" + t + "' in " + ctx))
+	}
+	if neg { .Ok(-val) } else { .Ok(val) }
+}
+
+fun XmlReqInt(node: XmlNode, key: String, ctx: String) -> I64 ! TilemapError {
+	match node.Attr(key) {
+		.Some(v) => ParseXmlI64(v, ctx + "@" + key)
+		.None => .Err(TilemapError.BadMap("missing attribute '" + key + "' in " + ctx))
+	}
+}
+
+fun XmlOptInt(node: XmlNode, key: String, defVal: I64, ctx: String) -> I64 ! TilemapError {
+	match node.Attr(key) {
+		.Some(v) => ParseXmlI64(v, ctx + "@" + key)
+		.None => .Ok(defVal)
+	}
+}
+
+fun XmlOptF64(node: XmlNode, key: String, defVal: F64, ctx: String) -> F64 ! TilemapError {
+	match node.Attr(key) {
+		.Some(v) => ParseXmlF64(v, ctx + "@" + key)
+		.None => .Ok(defVal)
+	}
+}
+
+fun ParseXmlPropertyNode(p: XmlNode, ctx: String, out: Map[String, PropertyValue]) -> Unit ! TilemapError {
+	let name = p.Attr("name") ?? ""
+	if name.Len() == 0 {
+		return .Err(TilemapError.BadMap("property missing 'name' in " + ctx))
+	}
+	let pType = p.Attr("type") ?? "string"
+	let rawVal = match p.Attr("value") {
+		.Some(v) => v
+		.None => p.text
+	}
+	let pv: PropertyValue = if pType == "bool" {
+		if rawVal == "true" || rawVal == "1" {
+			PropertyValue.BoolVal(true)
+		} else if rawVal == "false" || rawVal == "0" {
+			PropertyValue.BoolVal(false)
+		} else {
+			return .Err(TilemapError.BadMap("invalid bool property '" + name + "' in " + ctx))
+		}
+	} else if pType == "int" {
+		PropertyValue.IntVal(try ParseXmlI64(rawVal, ctx + ".property[" + name + "]"))
+	} else if pType == "float" {
+		PropertyValue.FloatVal(try ParseXmlF64(rawVal, ctx + ".property[" + name + "]"))
+	} else {
+		PropertyValue.StrVal(rawVal)
+	}
+	out.Set(name, pv)
+	.Ok(.())
+}
+
+fun ParseXmlProperties(node: XmlNode, ctx: String) -> Map[String, PropertyValue] ! TilemapError {
+	let out: Map[String, PropertyValue] = [:]
+	for ch in node.children {
+		if ch.tag != "properties" {
+			continue
+		}
+		for p in ch.children {
+			if p.tag == "property" {
+				try ParseXmlPropertyNode(p, ctx, out)
+			}
+		}
+	}
+	.Ok(out)
+}

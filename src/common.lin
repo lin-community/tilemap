@@ -1,0 +1,93 @@
+//! Shared validation, ASCII/UTF-8, and indexing helpers for JSON and TMX parsers.
+
+fun ToLowerAscii(s: String) -> String {
+	let n = s.Len()
+	if n == 0 {
+		return s
+	}
+	var needsLower = false
+	var i = 0
+	for i < n {
+		let b = s.ByteAt(i)
+		if b >= b'A' && b <= b'Z' {
+			needsLower = true
+			break
+		}
+		i += 1
+	}
+	if !needsLower {
+		return s
+	}
+	let sb = StringBuilder.WithCapacity(n)
+	i = 0
+	for i < n {
+		let b = s.ByteAt(i)
+		if b >= b'A' && b <= b'Z' {
+			sb.AppendByte(b + 32u8)
+		} else {
+			sb.AppendByte(b)
+		}
+		i += 1
+	}
+	sb.Build()
+}
+
+fun IsSolidLayerName(name: String) -> Bool {
+	let lower = ToLowerAscii(name)
+	lower == "collision" || lower == "solid" || lower == "walls"
+}
+
+fun HasTrueBoolProp(props: Map[String, PropertyValue], key: String) -> Bool {
+	match props.Get(key) {
+		.Some(v) => {
+			match v {
+				.BoolVal(b) => b
+				_ => false
+			}
+		}
+		.None => false
+	}
+}
+
+fun ValidateLimits(limits: TilemapLimits) -> Unit ! TilemapError {
+	if limits.maxWidth < 0 || limits.maxHeight < 0 || limits.maxLayers < 0 ||
+			limits.maxObjects < 0 || limits.maxTiles < 0 || limits.maxInputBytes < 0 ||
+			limits.maxJsonDepth < 0 {
+		return .Err(TilemapError.BadMap("TilemapLimits fields must be non-negative"))
+	}
+	.Ok(.())
+}
+
+@Inline
+@NoGC
+fun IsPowerOfTwoI64(v: I64) -> Bool {
+	v > 0 && (v & v - 1) == 0
+}
+
+fun AppendUtf8Raw(sb: StringBuilder, cp: I64) {
+	if cp < 0x80 {
+		sb.AppendByte(cp as U8)
+	} else if cp < 0x800 {
+		sb.AppendByte((0xC0 | (cp >> 6)) as U8)
+		sb.AppendByte((0x80 | (cp & 0x3F)) as U8)
+	} else if cp < 0x10000 {
+		sb.AppendByte((0xE0 | (cp >> 12)) as U8)
+		sb.AppendByte((0x80 | ((cp >> 6) & 0x3F)) as U8)
+		sb.AppendByte((0x80 | (cp & 0x3F)) as U8)
+	} else {
+		sb.AppendByte((0xF0 | (cp >> 18)) as U8)
+		sb.AppendByte((0x80 | ((cp >> 12) & 0x3F)) as U8)
+		sb.AppendByte((0x80 | ((cp >> 6) & 0x3F)) as U8)
+		sb.AppendByte((0x80 | (cp & 0x3F)) as U8)
+	}
+}
+
+fun RegisterNamedObject(objsByName: Map[String, List[MapObject]], obj: MapObject) {
+	if obj.name.Len() == 0 {
+		return
+	}
+	match objsByName.Get(obj.name) {
+		.Some(list) => list.Push(obj)
+		.None => objsByName.Set(obj.name, [obj])
+	}
+}

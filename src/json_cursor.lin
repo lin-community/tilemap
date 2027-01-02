@@ -1,0 +1,298 @@
+//! Strict RFC 8259 streaming zero-DOM JSON cursor and primitive value scanners.
+
+import core.math
+import std.strings
+
+const I64_MAX_DIV10: I64 = 922337203685477580
+const I64_MIN_DIV10: I64 = -922337203685477580
+
+struct JsonCursor {
+	src: String
+	bytes: Slice[U8]
+	n: I64
+	pos: I64
+	depth: I64
+	maxDepth: I64
+}
+
+enum JsonNum {
+	Int(I64)
+	Float(F64)
+}
+
+@Inline
+@NoGC
+fun JsonIsWs(b: U8) -> Bool {
+	b == b' ' || b == b'\t' || b == b'\r' || b == b'\n'
+}
+
+@Inline
+@NoGC
+fun JsonSkipWs(var cur: JsonCursor) {
+	let bytes = cur.bytes
+	let n = bytes.Len()
+	var p = cur.pos
+	for p < n && JsonIsWs(bytes[p]) {
+		p += 1
+	}
+	cur.pos = p
+}
+
+@Inline
+fun JsonEnterContainer(var cur: JsonCursor) -> Unit ! TilemapError {
+	cur.depth += 1
+	if cur.depth > cur.maxDepth {
+		return .Err(TilemapError.BadJson("JSON nesting depth exceeds maxJsonDepth=" + cur.maxDepth.ToString()))
+	}
+	.Ok(.())
+}
+
+@Inline
+@NoGC
+fun JsonLeaveContainer(var cur: JsonCursor) {
+	cur.depth -= 1
+}
+
+@Inline
+@NoGC
+fun HexDigitVal(b: U8) -> I64 {
+	if b >= b'0' && b <= b'9' {
+		return (b - b'0') as I64
+	}
+	if b >= b'a' && b <= b'f' {
+		return (b - b'a' + 10u8) as I64
+	}
+	if b >= b'A' && b <= b'F' {
+		return (b - b'A' + 10u8) as I64
+	}
+	-1
+}
+
+fun JsonReadHex4(bytes: Slice[U8], pos: I64, n: I64) -> I64 ! TilemapError {
+	if n - pos < 4 {
+		return .Err(TilemapError.BadJson("truncated \\uXXXX escape"))
+	}
+	let d0 = HexDigitVal(bytes[pos])
+	let d1 = HexDigitVal(bytes[pos + 1])
+	let d2 = HexDigitVal(bytes[pos + 2])
+	let d3 = HexDigitVal(bytes[pos + 3])
+	if d0 < 0 || d1 < 0 || d2 < 0 || d3 < 0 {
+		return .Err(TilemapError.BadJson("invalid hex digit in \\uXXXX escape"))
+	}
+	.Ok((d0 << 12) | (d1 << 8) | (d2 << 4) | d3)
+}
+
+fun JsonReadUnicodeEscape(bytes: Slice[U8], var p: I64, n: I64, sb: StringBuilder) -> Unit ! TilemapError {
+	let cp = try JsonReadHex4(bytes, p, n)
+	p += 4
+	if cp >= 0xD800 && cp <= 0xDBFF {
+		if n - p < 6 || bytes[p] != b'\\' || bytes[p + 1] != b'u' {
+			return .Err(TilemapError.BadJson("unpaired high surrogate in JSON string"))
+		}
+		let lo = try JsonReadHex4(bytes, p + 2, n)
+		if lo < 0xDC00 || lo > 0xDFFF {
+			return .Err(TilemapError.BadJson("invalid low surrogate in JSON string"))
+		}
+		p += 6
+		let full = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00)
+		AppendUtf8Raw(sb, full)
+		return .Ok(.())
+	}
+	if cp >= 0xDC00 && cp <= 0xDFFF {
+		return .Err(TilemapError.BadJson("unpaired low surrogate in JSON string"))
+	}
+	AppendUtf8Raw(sb, cp)
+	.Ok(.())
+}
+
+fun JsonReadStringEscaped(var cur: JsonCursor, start: I64, firstEsc: I64) -> String ! TilemapError {
+	let bytes = cur.bytes
+	let n = bytes.Len()
+	let sb = StringBuilder.WithCapacity(firstEsc - start + 32)
+	if firstEsc > start {
+		sb.Append(cur.src.Slice(start, firstEsc))
+	}
+	var p = firstEsc
+	for p < n {
+		let b = bytes[p]
+		if b == b'"' {
+			cur.pos = p + 1
+			return .Ok(sb.Build())
+		}
+		if b < 0x20u8 {
+			return .Err(TilemapError.BadJson("unescaped control character in JSON string"))
+		}
+		if b != b'\\' {
+			sb.AppendByte(b)
+			p += 1
+			continue
+		}
+		p += 1
+		if p >= n {
+			return .Err(TilemapError.BadJson("unterminated escape in JSON string"))
+		}
+		let esc = bytes[p]
+		p += 1
+		if esc == b'"' || esc == b'\\' || esc == b'/' {
+			sb.AppendByte(esc)
+		} else if esc == b'b' {
+			sb.AppendByte(0x08u8)
+		} else if esc == b'f' {
+			sb.AppendByte(0x0Cu8)
+		} else if esc == b'n' {
+			sb.AppendByte(b'\n')
+		} else if esc == b'r' {
+			sb.AppendByte(b'\r')
+		} else if esc == b't' {
+			sb.AppendByte(b'\t')
+		} else if esc == b'u' {
+			try JsonReadUnicodeEscape(bytes, var p, n, sb)
+		} else {
+			return .Err(TilemapError.BadJson("invalid escape sequence in JSON string"))
+		}
+	}
+	.Err(TilemapError.BadJson("unterminated JSON string"))
+}
+
+/// Parses a strict RFC 8259 JSON string. Zero-copy slice when no escapes are present.
+fun JsonReadString(var cur: JsonCursor) -> String ! TilemapError {
+	JsonSkipWs(var cur)
+	let bytes = cur.bytes
+	let n = bytes.Len()
+	if cur.pos >= n || bytes[cur.pos] != b'"' {
+		return .Err(TilemapError.BadJson("expected JSON string"))
+	}
+	let start = cur.pos + 1
+	var p = start
+	for p < n {
+		let b = bytes[p]
+		if b == b'"' {
+			cur.pos = p + 1
+			return .Ok(cur.src.Slice(start, p))
+		}
+		if b == b'\\' {
+			return JsonReadStringEscaped(var cur, start, p)
+		}
+		if b < 0x20u8 {
+			return .Err(TilemapError.BadJson("unescaped control character in JSON string"))
+		}
+		p += 1
+	}
+	.Err(TilemapError.BadJson("unterminated JSON string"))
+}
+
+fun JsonReadNumber(var cur: JsonCursor) -> JsonNum ! TilemapError {
+	JsonSkipWs(var cur)
+	let bytes = cur.bytes
+	let n = bytes.Len()
+	let start = cur.pos
+	var p = start
+	if p >= n {
+		return .Err(TilemapError.BadJson("unexpected EOF while parsing number"))
+	}
+	var neg = false
+	if bytes[p] == b'-' {
+		neg = true
+		p += 1
+		if p >= n {
+			return .Err(TilemapError.BadJson("invalid JSON number"))
+		}
+	}
+	var isFloat = false
+	var intAcc: I64 = 0
+	var intOverflow = false
+	if bytes[p] == b'0' {
+		p += 1
+		if p < n && bytes[p] >= b'0' && bytes[p] <= b'9' {
+			return .Err(TilemapError.BadJson("leading zero in JSON number"))
+		}
+	} else if bytes[p] >= b'1' && bytes[p] <= b'9' {
+		for p < n && bytes[p] >= b'0' && bytes[p] <= b'9' {
+			let d = (bytes[p] - b'0') as I64
+			if !intOverflow {
+				if neg {
+					if intAcc < I64_MIN_DIV10 || (intAcc == I64_MIN_DIV10 && d > 8) {
+						intOverflow = true
+					} else {
+						intAcc = intAcc * 10 - d
+					}
+				} else if intAcc > I64_MAX_DIV10 || (intAcc == I64_MAX_DIV10 && d > 7) {
+					intOverflow = true
+				} else {
+					intAcc = intAcc * 10 + d
+				}
+			}
+			p += 1
+		}
+	} else {
+		return .Err(TilemapError.BadJson("invalid JSON number"))
+	}
+
+	if p < n && bytes[p] == b'.' {
+		isFloat = true
+		p += 1
+		if p >= n || bytes[p] < b'0' || bytes[p] > b'9' {
+			return .Err(TilemapError.BadJson("missing fractional digits in JSON number"))
+		}
+		for p < n && bytes[p] >= b'0' && bytes[p] <= b'9' {
+			p += 1
+		}
+	}
+	if p < n && (bytes[p] == b'e' || bytes[p] == b'E') {
+		isFloat = true
+		p += 1
+		if p < n && (bytes[p] == b'+' || bytes[p] == b'-') {
+			p += 1
+		}
+		if p >= n || bytes[p] < b'0' || bytes[p] > b'9' {
+			return .Err(TilemapError.BadJson("missing exponent digits in JSON number"))
+		}
+		for p < n && bytes[p] >= b'0' && bytes[p] <= b'9' {
+			p += 1
+		}
+	}
+
+	cur.pos = p
+	if !isFloat && !intOverflow {
+		return .Ok(JsonNum.Int(intAcc))
+	}
+	let slice = cur.src.Slice(start, p)
+	match F64.Parse(slice) {
+		.Some(f) => {
+			if !math.IsFinite(f) {
+				return .Err(TilemapError.BadJson("non-finite JSON number"))
+			}
+			.Ok(JsonNum.Float(f))
+		}
+		.None => .Err(TilemapError.BadJson("invalid JSON float"))
+	}
+}
+
+fun JsonReadBool(var cur: JsonCursor) -> Bool ! TilemapError {
+	JsonSkipWs(var cur)
+	let bytes = cur.bytes
+	let n = bytes.Len()
+	let p = cur.pos
+	if n - p >= 4 && bytes[p] == b't' && bytes[p + 1] == b'r' && bytes[p + 2] == b'u' && bytes[p + 3] == b'e' {
+		cur.pos = p + 4
+		return .Ok(true)
+	}
+	if n - p >= 5 && bytes[p] == b'f' && bytes[p + 1] == b'a' && bytes[p + 2] == b'l' &&
+			bytes[p + 3] == b's' && bytes[p + 4] == b'e' {
+		cur.pos = p + 5
+		return .Ok(false)
+	}
+	.Err(TilemapError.BadJson("expected boolean"))
+}
+
+fun JsonReadNull(var cur: JsonCursor) -> Unit ! TilemapError {
+	JsonSkipWs(var cur)
+	let bytes = cur.bytes
+	let n = bytes.Len()
+	let p = cur.pos
+	if n - p >= 4 && bytes[p] == b'n' && bytes[p + 1] == b'u' && bytes[p + 2] == b'l' && bytes[p + 3] == b'l' {
+		cur.pos = p + 4
+		return .Ok(.())
+	}
+	.Err(TilemapError.BadJson("expected null"))
+}

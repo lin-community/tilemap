@@ -14,7 +14,7 @@
 
 ```toml
 [dependencies]
-"lin-community/tilemap" = "0.1.5"
+"lin-community/tilemap" = "0.1.7"
 ```
 
 ## 快速开始
@@ -88,25 +88,26 @@ fun Demo(jsonSrc: String) {
 
 ## 性能基准（Performance Baselines）
 
-在 `Lin 0.22.0-rc.1`（Apple Silicon `aarch64-macos`）下运行 `lin bench --opt speed --samples 5 --time 300ms .` 实测（`0.1.4 -> 0.1.5`，`0 unsafe`）：
+在 `Lin 0.22.0`（Apple Silicon `aarch64-macos`）下运行 `lin bench --opt speed --time 100ms --samples 3 --compare pre_opt .` 实测（`0.1.6 -> 0.1.7`，`0 unsafe`）：
 
-| 基准项 | 负载 | `0.1.4` 中位数 | `0.1.5` 中位数 | 加速比 | 吞吐 | B/op | allocs/op |
+| 基准项 | 负载 | `0.1.6` 中位数 | `0.1.7` 中位数 | 变化 | 吞吐 | B/op | allocs/op |
 | :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `BenchParseTilemap256` | 解析 256×256 正交 JSON（2 个图块层 + 256 个对象） | `20.4 ms`（`7.3 MB / 2427a`） | `1.8 ms` | **11.3×** | `163.8 MB/s` | `1.2 MB` | `337` |
-| `BenchObjectsNamed` | 512 对象地图上 2 次预索引 `ObjectsNamedInto` 查询 | `1.7 us` | `269.0 ns` | **6.32×** | - | `0 B` | `0` |
-| `BenchTileAt10k` | 10,000 次 `TileAt("ground", tx, ty)` 查询 | `321.7 us` | `124.1 us` | **2.59×** | - | `0 B` | `0` |
-| `BenchVisibleRange` | 1,000 次 `VisibleRange` 视口裁剪（含负摄像机坐标） | `35.1 us` | `27.6 us` | **1.27×** | - | `0 B` | `0` |
+| `BenchParseTilemap256` | 解析 256×256 正交 JSON（2 个图块层 + 256 个对象） | `2.2 ms`（`337a`） | `1.8 ms` | **-16.9%** | `161.5 MB/s` | `1.2 MB` | `328` |
+| `BenchTileAt10k` | 10,000 次 `TileAt("ground", tx, ty)` 查询 | `157.8 us` | `123.5 us` | **-21.7%** | - | `0 B` | `0` |
+| `BenchVisibleRange` | 1,000 次 `VisibleRange` 视口裁剪（含负摄像机坐标） | `33.4 us` | `24.0 us` | **-28.2%** | - | `0 B` | `0` |
+| `BenchObjectsNamed` | 512 对象地图上 2 次预索引 `ObjectsNamedInto` 查询 | `319.2 ns` | `312.9 ns` | **-2.0%** | - | `0 B` | `0` |
 
-> 说明：`BenchParseTilemap256` 使用严格 RFC 8259 零 DOM 流式解析器（`allowDuplicateKeys: false`、`maxDepth: 128`、`0 unsafe`），大幅消除中间 DOM 分配（`7.3 MB -> 1.2 MB`，`2427 -> 337` 次分配）；所有查询与视口裁剪热路径均为 `0` 堆分配。
+> 说明：`BenchParseTilemap256` 使用严格 RFC 8259 零 DOM 流式解析器（`allowDuplicateKeys: false`、`maxDepth: 128`、`0 unsafe`）与批量 GID 写入；所有查询与视口裁剪热路径均为 `0` 堆分配。
 
 ## 开发与校验
 
 ```bash
 lin fmt --check .
-lin check --deny-warnings .
+lin check --deny-warnings --include-tests .
 lin test --no-cache -v .
+lin test --no-cache --opt speed -v .
 lin test --no-cache --race -v .
-lin bench . --samples 5 --time 200ms
+lin bench --opt speed --samples 3 --time 100ms .
 ```
 
 ## 已知限制（Known Limitations）

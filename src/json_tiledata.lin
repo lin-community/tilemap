@@ -1,0 +1,220 @@
+//! Zero-DOM streaming parser for Tiled JSON `"data": [gid, ...]` tile arrays.
+
+fun SkipJsonFloatTail(bytes: Slice[U8], var p: I64, n: I64) -> Unit ! TilemapError {
+	if p < n && bytes[p] == b'.' {
+		p += 1
+		if p >= n || bytes[p] < b'0' || bytes[p] > b'9' {
+			return .Err(TilemapError.BadJson("missing fractional digits in JSON number"))
+		}
+		for p < n && bytes[p] >= b'0' && bytes[p] <= b'9' {
+			p += 1
+		}
+	}
+	if p < n && (bytes[p] == b'e' || bytes[p] == b'E') {
+		p += 1
+		if p < n && (bytes[p] == b'+' || bytes[p] == b'-') {
+			p += 1
+		}
+		if p >= n || bytes[p] < b'0' || bytes[p] > b'9' {
+			return .Err(TilemapError.BadJson("missing exponent digits in JSON number"))
+		}
+		for p < n && bytes[p] >= b'0' && bytes[p] <= b'9' {
+			p += 1
+		}
+	}
+	.Ok(.())
+}
+
+fun ParseJsonTileSlowEntry(
+	var cur: JsonCursor,
+	b: U8,
+	count: I64,
+	ctx: String,
+	var firstMapErr: ?TilemapError,
+) -> Unit ! TilemapError {
+	if b == b'-' {
+		match try JsonReadNumber(var cur) {
+			.Int(_) => {
+				if firstMapErr.IsNone() {
+					firstMapErr = .Some(TilemapError.BadMap("invalid tile gid at index " + count.ToString() + " in " + ctx))
+				}
+			}
+			.Float(_) => {
+				if firstMapErr.IsNone() {
+					firstMapErr = .Some(TilemapError.BadMap("tilelayer data entry must be an integer at index " + count.ToString() + " in " + ctx))
+				}
+			}
+		}
+		return .Ok(.())
+	}
+	try JsonSkipValue(var cur)
+	if firstMapErr.IsNone() {
+		firstMapErr = .Some(TilemapError.BadMap("tilelayer data entry must be an integer at index " + count.ToString() + " in " + ctx))
+	}
+	.Ok(.())
+}
+
+/// Streams a tile layer's `"data": [gid, gid, ...]` integer array directly into `List[I64]` with zero DOM nodes.
+fun ParseJsonTileDataArray(
+	var cur: JsonCursor,
+	capHint: I64,
+	maxStore: I64,
+	ctx: String,
+) -> struct(List[I64], ?TilemapError) ! TilemapError {
+	JsonSkipWs(var cur)
+	let bytes = cur.bytes
+	let n = bytes.Len()
+	if cur.pos >= n || bytes[cur.pos] != b'[' {
+		try JsonSkipValue(var cur)
+		return .Ok(.([], .Some(TilemapError.BadMap("expected JSON array for " + ctx + ".data"))))
+	}
+	try JsonEnterContainer(var cur)
+	var p = cur.pos + 1
+	let initCap = if capHint > 0 && capHint <= maxStore {
+		capHint
+	} else if maxStore < 256 {
+		maxStore
+	} else {
+		256
+	}
+	let tiles = List[I64].WithCapacity(initCap)
+	var firstMapErr: ?TilemapError = .None
+	for p < n && JsonIsWs(bytes[p]) {
+		p += 1
+	}
+	if p < n && bytes[p] == b']' {
+		cur.pos = p + 1
+		JsonLeaveContainer(var cur)
+		return .Ok(.(tiles, .None))
+	}
+	var count: I64 = 0
+	var stored: I64 = 0
+	var batch: Array[I64, 32] = [
+		0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+		0,
+	]
+	for true {
+		// Tight batched fast loop for compact unsigned decimal GIDs followed by ','.
+		for p + 3 < n && maxStore - stored >= 32 {
+			var k: I64 = 0
+			for k < 32 && p + 3 < n {
+				let b0 = bytes[p]
+				if b0 < b'0' || b0 > b'9' {
+					break
+				}
+				let b1 = bytes[p + 1]
+				if b1 == b',' {
+					batch[k] = (b0 - b'0') as I64
+					k += 1
+					p += 2
+					continue
+				}
+				if b0 == b'0' || b1 < b'0' || b1 > b'9' {
+					break
+				}
+				let b2 = bytes[p + 2]
+				if b2 == b',' {
+					batch[k] = (b0 - b'0') as I64 * 10 + (b1 - b'0') as I64
+					k += 1
+					p += 3
+					continue
+				}
+				if b2 >= b'0' && b2 <= b'9' && bytes[p + 3] == b',' {
+					batch[k] = (b0 - b'0') as I64 * 100 + (b1 - b'0') as I64 * 10 + (b2 - b'0') as I64
+					k += 1
+					p += 4
+					continue
+				}
+				break
+			}
+			if k == 0 {
+				break
+			}
+			tiles.AppendSlice(batch[0..k])
+			stored += k
+			count += k
+			if k < 32 {
+				break
+			}
+		}
+
+		if p < n && bytes[p] <= b' ' {
+			for p < n && JsonIsWs(bytes[p]) {
+				p += 1
+			}
+		}
+		if p >= n {
+			return .Err(TilemapError.BadJson("unterminated tilelayer data array"))
+		}
+		let b = bytes[p]
+		if b >= b'0' && b <= b'9' {
+			var gid: I64 = (b - b'0') as I64
+			p += 1
+			if b == b'0' {
+				if p < n && bytes[p] >= b'0' && bytes[p] <= b'9' {
+					return .Err(TilemapError.BadJson("leading zero in JSON number"))
+				}
+			} else {
+				for p < n {
+					let c = bytes[p]
+					if c < b'0' || c > b'9' {
+						break
+					}
+					if gid <= GID_MAX_U32 {
+						gid = gid * 10 + (c - b'0') as I64
+					}
+					p += 1
+				}
+			}
+			if p < n && bytes[p] == b',' && gid <= GID_MAX_U32 {
+				if stored <= maxStore {
+					tiles.Push(gid)
+					stored += 1
+				}
+				count += 1
+				p += 1
+				continue
+			}
+			if p < n && (bytes[p] == b'.' || bytes[p] == b'e' || bytes[p] == b'E') {
+				try SkipJsonFloatTail(bytes, var p, n)
+				if firstMapErr.IsNone() {
+					firstMapErr = .Some(TilemapError.BadMap("tilelayer data entry must be an integer at index " + count.ToString() + " in " + ctx))
+				}
+			} else if gid > GID_MAX_U32 {
+				if firstMapErr.IsNone() {
+					firstMapErr = .Some(TilemapError.BadMap("invalid tile gid at index " + count.ToString() + " in " + ctx))
+				}
+			} else if stored <= maxStore {
+				tiles.Push(gid)
+				stored += 1
+			}
+			count += 1
+		} else {
+			cur.pos = p
+			try ParseJsonTileSlowEntry(var cur, b, count, ctx, var firstMapErr)
+			p = cur.pos
+			count += 1
+		}
+
+		if p < n && bytes[p] <= b' ' {
+			for p < n && JsonIsWs(bytes[p]) {
+				p += 1
+			}
+		}
+		if p >= n {
+			return .Err(TilemapError.BadJson("unterminated tilelayer data array"))
+		}
+		let sep = bytes[p]
+		if sep == b',' {
+			p += 1
+			continue
+		}
+		if sep == b']' {
+			cur.pos = p + 1
+			JsonLeaveContainer(var cur)
+			return .Ok(.(tiles, firstMapErr))
+		}
+		return .Err(TilemapError.BadJson("expected ',' or ']' in tilelayer data array"))
+	}
+	.Ok(.(tiles, firstMapErr))
+}

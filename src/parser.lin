@@ -1,1319 +1,120 @@
-//! Strict streaming zero-DOM orthogonal Tiled JSON parser with pre-allocation safety limits.
+//! Top-level streaming zero-DOM orthogonal Tiled JSON map parser and assembler.
 
-import core.math
-import std.strings
+fun LayerCtx(idx: I64) -> String {
+	"layers[" + idx.ToString() + "]"
+}
 
-fun ToLowerAscii(s: String) -> String {
-	let n = s.Len()
-	if n == 0 {
-		return s
-	}
-	var needsLower = false
+fun BuildTileMapFromPendingLayers(
+	width: I64,
+	height: I64,
+	tileWidth: I64,
+	tileHeight: I64,
+	tileCount: I64,
+	backgroundColor: String,
+	pendingLayers: List[PendingLayer],
+	solidGids: Map[I64, Bool],
+	objects: List[MapObject],
+	objectsByName: Map[String, List[MapObject]],
+	tilesets: List[TilesetRef],
+	mapProps: Map[String, PropertyValue],
+) -> TileMap ! TilemapError {
+	let tileLayers = List[TileLayer].WithCapacity(pendingLayers.Len())
+	let layerNames = List[String].WithCapacity(pendingLayers.Len())
+	let layerData = List[List[I64]].WithCapacity(pendingLayers.Len())
+	let tileLayerIndex: Map[String, I64] = [:]
+	let solidLayerIndices = List[I64].WithCapacity(pendingLayers.Len())
+
 	var i = 0
-	for i < n {
-		let b = s.ByteAt(i)
-		if b >= b'A' && b <= b'Z' {
-			needsLower = true
-			break
+	for i < pendingLayers.Len() {
+		let pl = pendingLayers[i]
+		if !pl.hasType {
+			return .Err(TilemapError.BadMap("missing required field 'type' in " + LayerCtx(i)))
+		}
+		if pl.layerType == "tilelayer" {
+			let lw = if pl.hasWidth { pl.width } else { width }
+			let lh = if pl.hasHeight { pl.height } else { height }
+			if lw != width || lh != height {
+				return .Err(TilemapError.BadMap("tilelayer dimensions do not match map dimensions in " + LayerCtx(i)))
+			}
+			if pl.encoding.Len() > 0 && pl.encoding != "csv" {
+				return .Err(TilemapError.BadMap("unsupported tilelayer encoding '" + pl.encoding + "' in " + LayerCtx(i)))
+			}
+			if !pl.hasData {
+				return .Err(TilemapError.BadMap("missing required field 'data' in " + LayerCtx(i)))
+			}
+			if let .Some(e) = pl.dataErr {
+				return .Err(e)
+			}
+			if pl.data.Len() != tileCount {
+				return .Err(TilemapError.BadMap("tilelayer data length " + pl.data.Len().ToString() + " != expected " +
+					tileCount.ToString() + " in " + LayerCtx(i)))
+			}
+			let isSolid = IsSolidLayerName(pl.name) || HasTrueBoolProp(pl.props, "solid") ||
+				HasTrueBoolProp(pl.props, "collidable")
+			let idx = tileLayers.Len()
+			if pl.name.Len() > 0 && !tileLayerIndex.Has(pl.name) {
+				tileLayerIndex.Set(pl.name, idx)
+			}
+			if isSolid {
+				solidLayerIndices.Push(idx)
+			}
+			layerNames.Push(pl.name)
+			layerData.Push(pl.data)
+			tileLayers.Push(TileLayer{
+				name: pl.name
+				width: width
+				height: height
+				visible: pl.visible
+				opacity: pl.opacity
+				offsetX: pl.offsetX
+				offsetY: pl.offsetY
+				isSolid: isSolid
+				data: pl.data
+				properties: pl.props
+			})
+		} else if pl.layerType == "objectgroup" {
+			if let .Some(e) = pl.objErr {
+				return .Err(e)
+			}
+		} else {
+			return .Err(TilemapError.BadMap("unsupported layer type '" + pl.layerType + "' in " + LayerCtx(i)))
 		}
 		i += 1
 	}
-	if !needsLower {
-		return s
-	}
-	let sb = StringBuilder.WithCapacity(n)
-	i = 0
-	for i < n {
-		let b = s.ByteAt(i)
-		if b >= b'A' && b <= b'Z' {
-			sb.AppendByte(b + 32u8)
-		} else {
-			sb.AppendByte(b)
-		}
-		i += 1
-	}
-	sb.Build()
-}
 
-fun IsSolidLayerName(name: String) -> Bool {
-	let lower = ToLowerAscii(name)
-	lower == "collision" || lower == "solid" || lower == "walls"
-}
-
-fun HasTrueBoolProp(props: Map[String, PropertyValue], key: String) -> Bool {
-	match props.Get(key) {
-		.Some(v) => {
-			match v {
-				.BoolVal(b) => b
-				_ => false
-			}
-		}
-		.None => false
-	}
-}
-
-fun ValidateLimits(limits: TilemapLimits) -> Unit ! TilemapError {
-	if limits.maxWidth < 0 || limits.maxHeight < 0 || limits.maxLayers < 0 ||
-			limits.maxObjects < 0 || limits.maxTiles < 0 || limits.maxInputBytes < 0 ||
-			limits.maxJsonDepth < 0 {
-		return .Err(TilemapError.BadMap("TilemapLimits fields must be non-negative"))
-	}
-	.Ok(.())
-}
-
-// ---------------------------------------------------------------------------
-// Strict RFC 8259 streaming JSON cursor (zero-DOM, safe)
-// ---------------------------------------------------------------------------
-
-struct JsonCursor {
-	src: String
-	bytes: Slice[U8]
-	n: I64
-	pos: I64
-	depth: I64
-	maxDepth: I64
-}
-
-enum JsonNum {
-	Int(I64)
-	Float(F64)
-}
-
-@Inline
-@NoGC
-fun JsonIsWs(b: U8) -> Bool {
-	b == b' ' || b == b'\t' || b == b'\r' || b == b'\n'
-}
-
-@Inline
-@NoGC
-fun JsonSkipWs(var cur: JsonCursor) {
-	let bytes = cur.bytes
-	let n = cur.n
-	var p = cur.pos
-	for p < n && JsonIsWs(bytes[p]) {
-		p += 1
-	}
-	cur.pos = p
-}
-
-@Inline
-fun JsonEnterContainer(var cur: JsonCursor) -> Unit ! TilemapError {
-	cur.depth += 1
-	if cur.depth > cur.maxDepth {
-		return .Err(TilemapError.BadJson("JSON nesting depth exceeds maxJsonDepth=" + cur.maxDepth.ToString()))
-	}
-	.Ok(.())
-}
-
-@Inline
-@NoGC
-fun JsonLeaveContainer(var cur: JsonCursor) {
-	cur.depth -= 1
-}
-
-@Inline
-@NoGC
-fun HexDigitVal(b: U8) -> I64 {
-	if b >= b'0' && b <= b'9' {
-		return (b - b'0') as I64
-	}
-	if b >= b'a' && b <= b'f' {
-		return (b - b'a' + 10u8) as I64
-	}
-	if b >= b'A' && b <= b'F' {
-		return (b - b'A' + 10u8) as I64
-	}
-	-1
-}
-
-fun JsonReadHex4(bytes: Slice[U8], pos: I64, n: I64) -> I64 ! TilemapError {
-	if n - pos < 4 {
-		return .Err(TilemapError.BadJson("truncated \\uXXXX escape"))
-	}
-	let d0 = HexDigitVal(bytes[pos])
-	let d1 = HexDigitVal(bytes[pos + 1])
-	let d2 = HexDigitVal(bytes[pos + 2])
-	let d3 = HexDigitVal(bytes[pos + 3])
-	if d0 < 0 || d1 < 0 || d2 < 0 || d3 < 0 {
-		return .Err(TilemapError.BadJson("invalid hex digit in \\uXXXX escape"))
-	}
-	.Ok((d0 << 12) | (d1 << 8) | (d2 << 4) | d3)
-}
-
-fun AppendJsonUtf8(sb: StringBuilder, cp: I64) {
-	if cp < 0x80 {
-		sb.AppendByte(cp as U8)
-	} else if cp < 0x800 {
-		sb.AppendByte((0xC0 | (cp >> 6)) as U8)
-		sb.AppendByte((0x80 | (cp & 0x3F)) as U8)
-	} else if cp < 0x10000 {
-		sb.AppendByte((0xE0 | (cp >> 12)) as U8)
-		sb.AppendByte((0x80 | ((cp >> 6) & 0x3F)) as U8)
-		sb.AppendByte((0x80 | (cp & 0x3F)) as U8)
+	let firstLayerName = if layerNames.Len() > 0 {
+		layerNames[0]
 	} else {
-		sb.AppendByte((0xF0 | (cp >> 18)) as U8)
-		sb.AppendByte((0x80 | ((cp >> 12) & 0x3F)) as U8)
-		sb.AppendByte((0x80 | ((cp >> 6) & 0x3F)) as U8)
-		sb.AppendByte((0x80 | (cp & 0x3F)) as U8)
+		""
 	}
-}
-
-/// Parses a strict RFC 8259 JSON string. Zero-copy slice when no escapes are present.
-fun JsonReadString(var cur: JsonCursor) -> String ! TilemapError {
-	JsonSkipWs(var cur)
-	let bytes = cur.bytes
-	let n = cur.n
-	if cur.pos >= n || bytes[cur.pos] != b'"' {
-		return .Err(TilemapError.BadJson("expected JSON string"))
-	}
-	cur.pos += 1
-	let start = cur.pos
-	var p = start
-	// Fast scan for unescaped ASCII/UTF-8 string
-	for p < n {
-		let b = bytes[p]
-		if b == b'"' {
-			cur.pos = p + 1
-			return .Ok(cur.src.Slice(start, p))
-		}
-		if b == b'\\' {
-			break
-		}
-		if b < 0x20u8 {
-			return .Err(TilemapError.BadJson("unescaped control character in JSON string"))
-		}
-		p += 1
-	}
-	if p >= n {
-		return .Err(TilemapError.BadJson("unterminated JSON string"))
-	}
-
-	let sb = StringBuilder.WithCapacity(p - start + 32)
-	if p > start {
-		sb.Append(cur.src.Slice(start, p))
-	}
-	for p < n {
-		let b = bytes[p]
-		if b == b'"' {
-			cur.pos = p + 1
-			return .Ok(sb.Build())
-		}
-		if b < 0x20u8 {
-			return .Err(TilemapError.BadJson("unescaped control character in JSON string"))
-		}
-		if b != b'\\' {
-			sb.AppendByte(b)
-			p += 1
-			continue
-		}
-		p += 1
-		if p >= n {
-			return .Err(TilemapError.BadJson("unterminated escape in JSON string"))
-		}
-		let esc = bytes[p]
-		p += 1
-		if esc == b'"' {
-			sb.AppendByte(b'"')
-		} else if esc == b'\\' {
-			sb.AppendByte(b'\\')
-		} else if esc == b'/' {
-			sb.AppendByte(b'/')
-		} else if esc == b'b' {
-			sb.AppendByte(0x08u8)
-		} else if esc == b'f' {
-			sb.AppendByte(0x0Cu8)
-		} else if esc == b'n' {
-			sb.AppendByte(b'\n')
-		} else if esc == b'r' {
-			sb.AppendByte(b'\r')
-		} else if esc == b't' {
-			sb.AppendByte(b'\t')
-		} else if esc == b'u' {
-			let cp = try JsonReadHex4(bytes, p, n)
-			p += 4
-			if cp >= 0xD800 && cp <= 0xDBFF {
-				if n - p < 6 || bytes[p] != b'\\' || bytes[p + 1] != b'u' {
-					return .Err(TilemapError.BadJson("unpaired high surrogate in JSON string"))
-				}
-				let lo = try JsonReadHex4(bytes, p + 2, n)
-				if lo < 0xDC00 || lo > 0xDFFF {
-					return .Err(TilemapError.BadJson("invalid low surrogate in JSON string"))
-				}
-				p += 6
-				let full = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00)
-				AppendJsonUtf8(sb, full)
-			} else if cp >= 0xDC00 && cp <= 0xDFFF {
-				return .Err(TilemapError.BadJson("unpaired low surrogate in JSON string"))
-			} else {
-				AppendJsonUtf8(sb, cp)
-			}
-		} else {
-			return .Err(TilemapError.BadJson("invalid escape sequence in JSON string"))
-		}
-	}
-	.Err(TilemapError.BadJson("unterminated JSON string"))
-}
-
-fun JsonReadNumber(var cur: JsonCursor) -> JsonNum ! TilemapError {
-	JsonSkipWs(var cur)
-	let bytes = cur.bytes
-	let n = cur.n
-	let start = cur.pos
-	var p = start
-	if p >= n {
-		return .Err(TilemapError.BadJson("unexpected EOF while parsing number"))
-	}
-	var neg = false
-	if bytes[p] == b'-' {
-		neg = true
-		p += 1
-		if p >= n {
-			return .Err(TilemapError.BadJson("invalid JSON number"))
-		}
-	}
-	var isFloat = false
-	var intAcc: I64 = 0
-	var intOverflow = false
-	if bytes[p] == b'0' {
-		p += 1
-		if p < n && bytes[p] >= b'0' && bytes[p] <= b'9' {
-			return .Err(TilemapError.BadJson("leading zero in JSON number"))
-		}
-	} else if bytes[p] >= b'1' && bytes[p] <= b'9' {
-		for p < n && bytes[p] >= b'0' && bytes[p] <= b'9' {
-			let d = (bytes[p] - b'0') as I64
-			if !intOverflow {
-				if neg {
-					if intAcc < (-9223372036854775807 - 1 + d) / 10 {
-						intOverflow = true
-					} else {
-						intAcc = intAcc * 10 - d
-					}
-				} else {
-					if intAcc > (9223372036854775807 - d) / 10 {
-						intOverflow = true
-					} else {
-						intAcc = intAcc * 10 + d
-					}
-				}
-			}
-			p += 1
-		}
+	let firstLayerData: List[I64] = if layerData.Len() > 0 {
+		layerData[0]
 	} else {
-		return .Err(TilemapError.BadJson("invalid JSON number"))
+		[]
 	}
-
-	if p < n && bytes[p] == b'.' {
-		isFloat = true
-		p += 1
-		if p >= n || bytes[p] < b'0' || bytes[p] > b'9' {
-			return .Err(TilemapError.BadJson("missing fractional digits in JSON number"))
-		}
-		for p < n && bytes[p] >= b'0' && bytes[p] <= b'9' {
-			p += 1
-		}
-	}
-	if p < n && (bytes[p] == b'e' || bytes[p] == b'E') {
-		isFloat = true
-		p += 1
-		if p < n && (bytes[p] == b'+' || bytes[p] == b'-') {
-			p += 1
-		}
-		if p >= n || bytes[p] < b'0' || bytes[p] > b'9' {
-			return .Err(TilemapError.BadJson("missing exponent digits in JSON number"))
-		}
-		for p < n && bytes[p] >= b'0' && bytes[p] <= b'9' {
-			p += 1
-		}
-	}
-
-	cur.pos = p
-	if !isFloat && !intOverflow {
-		return .Ok(JsonNum.Int(intAcc))
-	}
-	let slice = cur.src.Slice(start, p)
-	match F64.Parse(slice) {
-		.Some(f) => {
-			if !math.IsFinite(f) {
-				return .Err(TilemapError.BadJson("non-finite JSON number"))
-			}
-			.Ok(JsonNum.Float(f))
-		}
-		.None => .Err(TilemapError.BadJson("invalid JSON float"))
-	}
-}
-
-fun JsonReadBool(var cur: JsonCursor) -> Bool ! TilemapError {
-	JsonSkipWs(var cur)
-	let bytes = cur.bytes
-	let n = cur.n
-	let p = cur.pos
-	if n - p >= 4 && bytes[p] == b't' && bytes[p + 1] == b'r' && bytes[p + 2] == b'u' && bytes[p + 3] == b'e' {
-		cur.pos = p + 4
-		return .Ok(true)
-	}
-	if n - p >= 5 && bytes[p] == b'f' && bytes[p + 1] == b'a' && bytes[p + 2] == b'l' &&
-			bytes[p + 3] == b's' && bytes[p + 4] == b'e' {
-		cur.pos = p + 5
-		return .Ok(false)
-	}
-	.Err(TilemapError.BadJson("expected boolean"))
-}
-
-fun JsonReadNull(var cur: JsonCursor) -> Unit ! TilemapError {
-	JsonSkipWs(var cur)
-	let bytes = cur.bytes
-	let n = cur.n
-	let p = cur.pos
-	if n - p >= 4 && bytes[p] == b'n' && bytes[p + 1] == b'u' && bytes[p + 2] == b'l' && bytes[p + 3] == b'l' {
-		cur.pos = p + 4
-		return .Ok(.())
-	}
-	.Err(TilemapError.BadJson("expected null"))
-}
-
-fun JsonExpectColon(var cur: JsonCursor) -> Unit ! TilemapError {
-	JsonSkipWs(var cur)
-	if cur.pos >= cur.n || cur.bytes[cur.pos] != b':' {
-		return .Err(TilemapError.BadJson("expected ':' after JSON object key"))
-	}
-	cur.pos += 1
-	.Ok(.())
-}
-
-/// Validates and skips any RFC 8259 JSON value, enforcing `maxDepth` and duplicate-key rejection.
-fun JsonSkipValue(var cur: JsonCursor) -> Unit ! TilemapError {
-	JsonSkipWs(var cur)
-	if cur.pos >= cur.n {
-		return .Err(TilemapError.BadJson("unexpected EOF while parsing JSON value"))
-	}
-	let b = cur.bytes[cur.pos]
-	if b == b'"' {
-		_ = try JsonReadString(var cur)
-		return .Ok(.())
-	}
-	if b == b't' || b == b'f' {
-		_ = try JsonReadBool(var cur)
-		return .Ok(.())
-	}
-	if b == b'n' {
-		try JsonReadNull(var cur)
-		return .Ok(.())
-	}
-	if b == b'-' || (b >= b'0' && b <= b'9') {
-		_ = try JsonReadNumber(var cur)
-		return .Ok(.())
-	}
-	if b == b'[' {
-		try JsonEnterContainer(var cur)
-		cur.pos += 1
-		JsonSkipWs(var cur)
-		if cur.pos < cur.n && cur.bytes[cur.pos] == b']' {
-			cur.pos += 1
-			JsonLeaveContainer(var cur)
-			return .Ok(.())
-		}
-		for true {
-			try JsonSkipValue(var cur)
-			JsonSkipWs(var cur)
-			if cur.pos >= cur.n {
-				return .Err(TilemapError.BadJson("unterminated JSON array"))
-			}
-			let sep = cur.bytes[cur.pos]
-			if sep == b',' {
-				cur.pos += 1
-				continue
-			}
-			if sep == b']' {
-				cur.pos += 1
-				JsonLeaveContainer(var cur)
-				return .Ok(.())
-			}
-			return .Err(TilemapError.BadJson("expected ',' or ']' in JSON array"))
-		}
-	}
-	if b == b'{' {
-		try JsonEnterContainer(var cur)
-		cur.pos += 1
-		JsonSkipWs(var cur)
-		if cur.pos < cur.n && cur.bytes[cur.pos] == b'}' {
-			cur.pos += 1
-			JsonLeaveContainer(var cur)
-			return .Ok(.())
-		}
-		let seen: Map[String, Bool] = [:]
-		for true {
-			let key = try JsonReadString(var cur)
-			if seen.Has(key) {
-				return .Err(TilemapError.BadJson("duplicate JSON key '" + key + "'"))
-			}
-			seen.Set(key, true)
-			try JsonExpectColon(var cur)
-			try JsonSkipValue(var cur)
-			JsonSkipWs(var cur)
-			if cur.pos >= cur.n {
-				return .Err(TilemapError.BadJson("unterminated JSON object"))
-			}
-			let sep = cur.bytes[cur.pos]
-			if sep == b',' {
-				cur.pos += 1
-				continue
-			}
-			if sep == b'}' {
-				cur.pos += 1
-				JsonLeaveContainer(var cur)
-				return .Ok(.())
-			}
-			return .Err(TilemapError.BadJson("expected ',' or '}' in JSON object"))
-		}
-	}
-	.Err(TilemapError.BadJson("unexpected character in JSON value"))
-}
-
-fun CheckExtraDupOpt(var extrasOpt: ?List[String], key: String) -> Unit ! TilemapError {
-	match extrasOpt {
-		.Some(extras) => {
-			var i = 0
-			let n = extras.Len()
-			for i < n {
-				if extras[i] == key {
-					return .Err(TilemapError.BadJson("duplicate JSON key '" + key + "'"))
-				}
-				i += 1
-			}
-			extras.Push(key)
-		}
-		.None => {
-			extrasOpt = .Some([key])
-		}
-	}
-	.Ok(.())
-}
-
-/// Reads a JSON field expected to be a string; valid non-string JSON produces `.BadMap`, invalid JSON produces `.BadJson`.
-fun JsonExpectStrField(var cur: JsonCursor, key: String, ctx: String) -> String ! TilemapError {
-	JsonSkipWs(var cur)
-	if cur.pos < cur.n && cur.bytes[cur.pos] == b'"' {
-		return JsonReadString(var cur)
-	}
-	try JsonSkipValue(var cur)
-	.Err(TilemapError.BadMap("field '" + key + "' must be a string in " + ctx))
-}
-
-fun JsonExpectIntField(var cur: JsonCursor, key: String, ctx: String) -> I64 ! TilemapError {
-	JsonSkipWs(var cur)
-	if cur.pos < cur.n {
-		let b = cur.bytes[cur.pos]
-		if b == b'-' || (b >= b'0' && b <= b'9') {
-			match try JsonReadNumber(var cur) {
-				.Int(v) => return .Ok(v)
-				.Float(_) => return .Err(TilemapError.BadMap("field '" + key + "' must be an integer in " + ctx))
-			}
-		}
-	}
-	try JsonSkipValue(var cur)
-	.Err(TilemapError.BadMap("field '" + key + "' must be an integer in " + ctx))
-}
-
-fun JsonExpectNumField(var cur: JsonCursor, key: String, ctx: String) -> F64 ! TilemapError {
-	JsonSkipWs(var cur)
-	if cur.pos < cur.n {
-		let b = cur.bytes[cur.pos]
-		if b == b'-' || (b >= b'0' && b <= b'9') {
-			match try JsonReadNumber(var cur) {
-				.Int(v) => return .Ok(v as F64)
-				.Float(f) => {
-					if !math.IsFinite(f) {
-						return .Err(TilemapError.BadMap("field '" + key + "' must be finite in " + ctx))
-					}
-					return .Ok(f)
-				}
-			}
-		}
-	}
-	try JsonSkipValue(var cur)
-	.Err(TilemapError.BadMap("field '" + key + "' must be a number in " + ctx))
-}
-
-fun JsonExpectBoolField(var cur: JsonCursor, key: String, ctx: String) -> Bool ! TilemapError {
-	JsonSkipWs(var cur)
-	if cur.pos < cur.n && (cur.bytes[cur.pos] == b't' || cur.bytes[cur.pos] == b'f') {
-		return JsonReadBool(var cur)
-	}
-	try JsonSkipValue(var cur)
-	.Err(TilemapError.BadMap("field '" + key + "' must be a boolean in " + ctx))
-}
-
-// ---------------------------------------------------------------------------
-// Streaming Tiled JSON structure parsers
-// ---------------------------------------------------------------------------
-
-fun ParseJsonProperties(var cur: JsonCursor, ctx: String) -> Map[String, PropertyValue] ! TilemapError {
-	JsonSkipWs(var cur)
-	if cur.pos >= cur.n || cur.bytes[cur.pos] != b'[' {
-		try JsonSkipValue(var cur)
-		return .Err(TilemapError.BadMap("expected JSON array for " + ctx + ".properties"))
-	}
-	try JsonEnterContainer(var cur)
-	cur.pos += 1
-	let out: Map[String, PropertyValue] = [:]
-	JsonSkipWs(var cur)
-	if cur.pos < cur.n && cur.bytes[cur.pos] == b']' {
-		cur.pos += 1
-		JsonLeaveContainer(var cur)
-		return .Ok(out)
-	}
-	var idx = 0
-	for true {
-		let pCtx = ctx + ".properties[" + idx.ToString() + "]"
-		JsonSkipWs(var cur)
-		if cur.pos >= cur.n || cur.bytes[cur.pos] != b'{' {
-			try JsonSkipValue(var cur)
-			return .Err(TilemapError.BadMap("expected JSON object for " + pCtx))
-		}
-		try JsonEnterContainer(var cur)
-		cur.pos += 1
-		var pName = ""
-		var hasVal = false
-		var pVal = PropertyValue.BoolVal(false)
-		var badValType = false
-		var seenMask: U64 = 0u64
-		var extraKeys: ?List[String] = .None
-		JsonSkipWs(var cur)
-		if cur.pos < cur.n && cur.bytes[cur.pos] == b'}' {
-			cur.pos += 1
-			JsonLeaveContainer(var cur)
-		} else {
-			for true {
-				let key = try JsonReadString(var cur)
-				try JsonExpectColon(var cur)
-				if key == "name" {
-					if (seenMask & 1u64) != 0u64 {
-						return .Err(TilemapError.BadJson("duplicate JSON key 'name'"))
-					}
-					seenMask |= 1u64
-					pName = try JsonExpectStrField(var cur, "name", pCtx)
-				} else if key == "value" {
-					if (seenMask & 2u64) != 0u64 {
-						return .Err(TilemapError.BadJson("duplicate JSON key 'value'"))
-					}
-					seenMask |= 2u64
-					hasVal = true
-					JsonSkipWs(var cur)
-					if cur.pos >= cur.n {
-						return .Err(TilemapError.BadJson("unexpected EOF in property value"))
-					}
-					let vb = cur.bytes[cur.pos]
-					if vb == b'"' {
-						pVal = PropertyValue.StrVal(try JsonReadString(var cur))
-					} else if vb == b't' || vb == b'f' {
-						pVal = PropertyValue.BoolVal(try JsonReadBool(var cur))
-					} else if vb == b'-' || (vb >= b'0' && vb <= b'9') {
-						match try JsonReadNumber(var cur) {
-							.Int(iv) => pVal = PropertyValue.IntVal(iv)
-							.Float(fv) => pVal = PropertyValue.FloatVal(fv)
-						}
-					} else {
-						try JsonSkipValue(var cur)
-						badValType = true
-					}
-				} else if key == "type" {
-					if (seenMask & 4u64) != 0u64 {
-						return .Err(TilemapError.BadJson("duplicate JSON key 'type'"))
-					}
-					seenMask |= 4u64
-					try JsonSkipValue(var cur)
-				} else {
-					try CheckExtraDupOpt(var extraKeys, key)
-					try JsonSkipValue(var cur)
-				}
-				JsonSkipWs(var cur)
-				if cur.pos >= cur.n {
-					return .Err(TilemapError.BadJson("unterminated property object"))
-				}
-				let sep = cur.bytes[cur.pos]
-				if sep == b',' {
-					cur.pos += 1
-					continue
-				}
-				if sep == b'}' {
-					cur.pos += 1
-					JsonLeaveContainer(var cur)
-					break
-				}
-				return .Err(TilemapError.BadJson("expected ',' or '}' in property object"))
-			}
-		}
-		if pName.Len() == 0 {
-			return .Err(TilemapError.BadMap("property missing non-empty 'name' in " + ctx))
-		}
-		if !hasVal {
-			return .Err(TilemapError.BadMap("property '" + pName + "' missing 'value' in " + ctx))
-		}
-		if badValType {
-			return .Err(TilemapError.BadMap("unsupported property value type for '" + pName + "' in " + ctx))
-		}
-		out.Set(pName, pVal)
-		idx += 1
-		JsonSkipWs(var cur)
-		if cur.pos >= cur.n {
-			return .Err(TilemapError.BadJson("unterminated properties array"))
-		}
-		let sep = cur.bytes[cur.pos]
-		if sep == b',' {
-			cur.pos += 1
-			continue
-		}
-		if sep == b']' {
-			cur.pos += 1
-			JsonLeaveContainer(var cur)
-			return .Ok(out)
-		}
-		return .Err(TilemapError.BadJson("expected ',' or ']' in properties array"))
-	}
-	.Ok(out)
-}
-
-/// Streams a tile layer's `"data": [gid, gid, ...]` integer array directly into `List[I64]` with zero DOM nodes.
-fun ParseJsonTileDataArray(
-	var cur: JsonCursor,
-	capHint: I64,
-	maxStore: I64,
-	ctx: String,
-) -> struct(List[I64], ?TilemapError) ! TilemapError {
-	JsonSkipWs(var cur)
-	if cur.pos >= cur.n || cur.bytes[cur.pos] != b'[' {
-		try JsonSkipValue(var cur)
-		return .Ok(.([], .Some(TilemapError.BadMap("expected JSON array for " + ctx + ".data"))))
-	}
-	try JsonEnterContainer(var cur)
-	cur.pos += 1
-	let initCap = if capHint > 0 && capHint <= maxStore {
-		capHint
-	} else if maxStore < 256 {
-		maxStore
-	} else {
-		256
-	}
-	let tiles = List[I64].WithCapacity(initCap)
-	var firstMapErr: ?TilemapError = .None
-	let bytes = cur.bytes
-	let n = cur.n
-	var p = cur.pos
-	for p < n && JsonIsWs(bytes[p]) {
-		p += 1
-	}
-	if p < n && bytes[p] == b']' {
-		cur.pos = p + 1
-		JsonLeaveContainer(var cur)
-		return .Ok(.(tiles, .None))
-	}
-	var count: I64 = 0
-	for true {
-		if p < n && bytes[p] <= b' ' {
-			for p < n && JsonIsWs(bytes[p]) {
-				p += 1
-			}
-		}
-		if p >= n {
-			return .Err(TilemapError.BadJson("unterminated tilelayer data array"))
-		}
-		let b = bytes[p]
-		// Hot path: unsigned decimal integer GID (99.999% of tile entries)
-		if b >= b'0' && b <= b'9' {
-			var gid: I64 = (b - b'0') as I64
-			p += 1
-			if b == b'0' {
-				if p < n && bytes[p] >= b'0' && bytes[p] <= b'9' {
-					return .Err(TilemapError.BadJson("leading zero in JSON number"))
-				}
-			} else {
-				var overflow = false
-				for p < n {
-					let c = bytes[p]
-					if c < b'0' || c > b'9' {
-						break
-					}
-					if !overflow {
-						gid = gid * 10 + (c - b'0') as I64
-						if gid > GID_MAX_U32 {
-							overflow = true
-						}
-					}
-					p += 1
-				}
-				if overflow {
-					gid = GID_MAX_U32 + 1
-				}
-			}
-			// Fast path: immediate ',' separator with valid GID (no whitespace, no float)
-			if p < n && bytes[p] == b',' && gid <= GID_MAX_U32 {
-				if tiles.Len() <= maxStore {
-					tiles.Push(gid)
-				}
-				count += 1
-				p += 1
-				continue
-			}
-			// Check if this number actually has fractional/exponent part (valid JSON float, invalid tile GID)
-			if p < n && (bytes[p] == b'.' || bytes[p] == b'e' || bytes[p] == b'E') {
-				if bytes[p] == b'.' {
-					p += 1
-					if p >= n || bytes[p] < b'0' || bytes[p] > b'9' {
-						return .Err(TilemapError.BadJson("missing fractional digits in JSON number"))
-					}
-					for p < n && bytes[p] >= b'0' && bytes[p] <= b'9' {
-						p += 1
-					}
-				}
-				if p < n && (bytes[p] == b'e' || bytes[p] == b'E') {
-					p += 1
-					if p < n && (bytes[p] == b'+' || bytes[p] == b'-') {
-						p += 1
-					}
-					if p >= n || bytes[p] < b'0' || bytes[p] > b'9' {
-						return .Err(TilemapError.BadJson("missing exponent digits in JSON number"))
-					}
-					for p < n && bytes[p] >= b'0' && bytes[p] <= b'9' {
-						p += 1
-					}
-				}
-				if firstMapErr.IsNone() {
-					firstMapErr = .Some(TilemapError.BadMap("tilelayer data entry must be an integer at index " + count.ToString() + " in " + ctx))
-				}
-			} else if gid > GID_MAX_U32 {
-				if firstMapErr.IsNone() {
-					firstMapErr = .Some(TilemapError.BadMap("invalid tile gid at index " + count.ToString() + " in " + ctx))
-				}
-			} else if tiles.Len() <= maxStore {
-				tiles.Push(gid)
-			}
-			count += 1
-		} else {
-			// Slow path: negative number or non-integer JSON value — validate JSON syntax strictly first!
-			cur.pos = p
-			if b == b'-' {
-				match try JsonReadNumber(var cur) {
-					.Int(_) => {
-						if firstMapErr.IsNone() {
-							firstMapErr = .Some(TilemapError.BadMap("invalid tile gid at index " + count.ToString() + " in " + ctx))
-						}
-					}
-					.Float(_) => {
-						if firstMapErr.IsNone() {
-							firstMapErr = .Some(TilemapError.BadMap("tilelayer data entry must be an integer at index " + count.ToString() + " in " + ctx))
-						}
-					}
-				}
-			} else {
-				try JsonSkipValue(var cur)
-				if firstMapErr.IsNone() {
-					firstMapErr = .Some(TilemapError.BadMap("tilelayer data entry must be an integer at index " + count.ToString() + " in " + ctx))
-				}
-			}
-			p = cur.pos
-			count += 1
-		}
-
-		if p < n && bytes[p] <= b' ' {
-			for p < n && JsonIsWs(bytes[p]) {
-				p += 1
-			}
-		}
-		if p >= n {
-			return .Err(TilemapError.BadJson("unterminated tilelayer data array"))
-		}
-		let sep = bytes[p]
-		if sep == b',' {
-			p += 1
-			continue
-		}
-		if sep == b']' {
-			cur.pos = p + 1
-			JsonLeaveContainer(var cur)
-			return .Ok(.(tiles, firstMapErr))
-		}
-		return .Err(TilemapError.BadJson("expected ',' or ']' in tilelayer data array"))
-	}
-	.Ok(.(tiles, firstMapErr))
-}
-
-fun ParseJsonObjectsArray(
-	var cur: JsonCursor,
-	limits: TilemapLimits,
-	layerName: String,
-	outObjs: List[MapObject],
-	objsByName: Map[String, List[MapObject]],
-	ctx: String,
-) -> ?TilemapError ! TilemapError {
-	JsonSkipWs(var cur)
-	if cur.pos >= cur.n || cur.bytes[cur.pos] != b'[' {
-		try JsonSkipValue(var cur)
-		return .Ok(.Some(TilemapError.BadMap("expected JSON array for " + ctx + ".objects")))
-	}
-	try JsonEnterContainer(var cur)
-	cur.pos += 1
-	JsonSkipWs(var cur)
-	if cur.pos < cur.n && cur.bytes[cur.pos] == b']' {
-		cur.pos += 1
-		JsonLeaveContainer(var cur)
-		return .Ok(.None)
-	}
-	var firstErr: ?TilemapError = .None
-	var oi = 0
-	for true {
-		JsonSkipWs(var cur)
-		if cur.pos >= cur.n || cur.bytes[cur.pos] != b'{' {
-			try JsonSkipValue(var cur)
-			if firstErr.IsNone() {
-				firstErr = .Some(TilemapError.BadMap("expected JSON object for " + ctx + ".objects[" + oi.ToString() + "]"))
-			}
-		} else {
-			try JsonEnterContainer(var cur)
-			cur.pos += 1
-			var id: I64 = 0
-			var name = ""
-			var typeStr = ""
-			var hasClass = false
-			var classStr = ""
-			var x = 0.0
-			var y = 0.0
-			var w = 0.0
-			var h = 0.0
-			var rot = 0.0
-			var gid: I64 = 0
-			var visible = true
-			var isPoint = false
-			var isEllipse = false
-			var props: Map[String, PropertyValue] = [:]
-			var seenMask: U64 = 0u64
-			var extraKeys: ?List[String] = .None
-
-			JsonSkipWs(var cur)
-			if cur.pos < cur.n && cur.bytes[cur.pos] == b'}' {
-				cur.pos += 1
-				JsonLeaveContainer(var cur)
-			} else {
-				for true {
-					let key = try JsonReadString(var cur)
-					try JsonExpectColon(var cur)
-					if key == "id" {
-						if (seenMask & 1u64) != 0u64 {
-							return .Err(TilemapError.BadJson("duplicate JSON key 'id'"))
-						}
-						seenMask |= 1u64
-						id = try JsonExpectIntField(var cur, "id", ctx)
-					} else if key == "name" {
-						if (seenMask & 2u64) != 0u64 {
-							return .Err(TilemapError.BadJson("duplicate JSON key 'name'"))
-						}
-						seenMask |= 2u64
-						name = try JsonExpectStrField(var cur, "name", ctx)
-					} else if key == "type" {
-						if (seenMask & 4u64) != 0u64 {
-							return .Err(TilemapError.BadJson("duplicate JSON key 'type'"))
-						}
-						seenMask |= 4u64
-						typeStr = try JsonExpectStrField(var cur, "type", ctx)
-					} else if key == "class" {
-						if (seenMask & 8u64) != 0u64 {
-							return .Err(TilemapError.BadJson("duplicate JSON key 'class'"))
-						}
-						seenMask |= 8u64
-						hasClass = true
-						classStr = try JsonExpectStrField(var cur, "class", ctx)
-					} else if key == "x" {
-						if (seenMask & 16u64) != 0u64 {
-							return .Err(TilemapError.BadJson("duplicate JSON key 'x'"))
-						}
-						seenMask |= 16u64
-						x = try JsonExpectNumField(var cur, "x", ctx)
-					} else if key == "y" {
-						if (seenMask & 32u64) != 0u64 {
-							return .Err(TilemapError.BadJson("duplicate JSON key 'y'"))
-						}
-						seenMask |= 32u64
-						y = try JsonExpectNumField(var cur, "y", ctx)
-					} else if key == "width" {
-						if (seenMask & 64u64) != 0u64 {
-							return .Err(TilemapError.BadJson("duplicate JSON key 'width'"))
-						}
-						seenMask |= 64u64
-						w = try JsonExpectNumField(var cur, "width", ctx)
-					} else if key == "height" {
-						if (seenMask & 128u64) != 0u64 {
-							return .Err(TilemapError.BadJson("duplicate JSON key 'height'"))
-						}
-						seenMask |= 128u64
-						h = try JsonExpectNumField(var cur, "height", ctx)
-					} else if key == "rotation" {
-						if (seenMask & 256u64) != 0u64 {
-							return .Err(TilemapError.BadJson("duplicate JSON key 'rotation'"))
-						}
-						seenMask |= 256u64
-						rot = try JsonExpectNumField(var cur, "rotation", ctx)
-					} else if key == "gid" {
-						if (seenMask & 512u64) != 0u64 {
-							return .Err(TilemapError.BadJson("duplicate JSON key 'gid'"))
-						}
-						seenMask |= 512u64
-						gid = try JsonExpectIntField(var cur, "gid", ctx)
-					} else if key == "visible" {
-						if (seenMask & 1024u64) != 0u64 {
-							return .Err(TilemapError.BadJson("duplicate JSON key 'visible'"))
-						}
-						seenMask |= 1024u64
-						visible = try JsonExpectBoolField(var cur, "visible", ctx)
-					} else if key == "point" {
-						if (seenMask & 2048u64) != 0u64 {
-							return .Err(TilemapError.BadJson("duplicate JSON key 'point'"))
-						}
-						seenMask |= 2048u64
-						isPoint = try JsonExpectBoolField(var cur, "point", ctx)
-					} else if key == "ellipse" {
-						if (seenMask & 4096u64) != 0u64 {
-							return .Err(TilemapError.BadJson("duplicate JSON key 'ellipse'"))
-						}
-						seenMask |= 4096u64
-						isEllipse = try JsonExpectBoolField(var cur, "ellipse", ctx)
-					} else if key == "properties" {
-						if (seenMask & 8192u64) != 0u64 {
-							return .Err(TilemapError.BadJson("duplicate JSON key 'properties'"))
-						}
-						seenMask |= 8192u64
-						props = try ParseJsonProperties(var cur, ctx + ".objects[" + oi.ToString() + "]")
-					} else {
-						try CheckExtraDupOpt(var extraKeys, key)
-						try JsonSkipValue(var cur)
-					}
-					JsonSkipWs(var cur)
-					if cur.pos >= cur.n {
-						return .Err(TilemapError.BadJson("unterminated object entry"))
-					}
-					let sep = cur.bytes[cur.pos]
-					if sep == b',' {
-						cur.pos += 1
-						continue
-					}
-					if sep == b'}' {
-						cur.pos += 1
-						JsonLeaveContainer(var cur)
-						break
-					}
-					return .Err(TilemapError.BadJson("expected ',' or '}' in object entry"))
-				}
-			}
-
-			if outObjs.Len() >= limits.maxObjects {
-				if firstErr.IsNone() {
-					firstErr = .Some(TilemapError.LimitExceeded("object count exceeds maxObjects=" + limits.maxObjects.ToString()))
-				}
-			} else if gid < 0 || gid > GID_MAX_U32 {
-				if firstErr.IsNone() {
-					firstErr = .Some(TilemapError.BadMap("object gid out of valid range in " + ctx + ".objects[" + oi.ToString() + "]"))
-				}
-			} else {
-				let obj = MapObject{
-					id: id
-					name: name
-					className: if hasClass { classStr } else { typeStr }
-					layerName: layerName
-					x: x
-					y: y
-					width: w
-					height: h
-					rotation: rot
-					gid: gid
-					visible: visible
-					isPoint: isPoint
-					isEllipse: isEllipse
-					properties: props
-				}
-				outObjs.Push(obj)
-				if name.Len() > 0 {
-					match objsByName.Get(name) {
-						.Some(list) => list.Push(obj)
-						.None => objsByName.Set(name, [obj])
-					}
-				}
-			}
-		}
-		oi += 1
-		JsonSkipWs(var cur)
-		if cur.pos >= cur.n {
-			return .Err(TilemapError.BadJson("unterminated objects array"))
-		}
-		let sep = cur.bytes[cur.pos]
-		if sep == b',' {
-			cur.pos += 1
-			continue
-		}
-		if sep == b']' {
-			cur.pos += 1
-			JsonLeaveContainer(var cur)
-			return .Ok(firstErr)
-		}
-		return .Err(TilemapError.BadJson("expected ',' or ']' in objects array"))
-	}
-	.Ok(firstErr)
-}
-
-struct PendingLayer {
-	hasType: Bool
-	layerType: String
-	name: String
-	hasWidth: Bool
-	width: I64
-	hasHeight: Bool
-	height: I64
-	encoding: String
-	visible: Bool
-	opacity: F64
-	offsetX: I64
-	offsetY: I64
-	hasData: Bool
-	data: List[I64]
-	dataErr: ?TilemapError
-	props: Map[String, PropertyValue]
-	objStart: I64
-	objEnd: I64
-	objErr: ?TilemapError
-}
-
-fun ParseJsonLayers(
-	var cur: JsonCursor,
-	limits: TilemapLimits,
-	capHint: I64,
-	outLayers: List[PendingLayer],
-	outObjs: List[MapObject],
-	objsByName: Map[String, List[MapObject]],
-) -> ?TilemapError ! TilemapError {
-	JsonSkipWs(var cur)
-	if cur.pos >= cur.n || cur.bytes[cur.pos] != b'[' {
-		try JsonSkipValue(var cur)
-		return .Ok(.Some(TilemapError.BadMap("expected JSON array for map.layers")))
-	}
-	try JsonEnterContainer(var cur)
-	cur.pos += 1
-	JsonSkipWs(var cur)
-	if cur.pos < cur.n && cur.bytes[cur.pos] == b']' {
-		cur.pos += 1
-		JsonLeaveContainer(var cur)
-		return .Ok(.None)
-	}
-	var firstErr: ?TilemapError = .None
-	var li = 0
-	for true {
-		let ctx = "layers[" + li.ToString() + "]"
-		JsonSkipWs(var cur)
-		if cur.pos >= cur.n || cur.bytes[cur.pos] != b'{' {
-			try JsonSkipValue(var cur)
-			if firstErr.IsNone() {
-				firstErr = .Some(TilemapError.BadMap("expected JSON object for " + ctx))
-			}
-		} else {
-			try JsonEnterContainer(var cur)
-			cur.pos += 1
-			var hasType = false
-			var lType = ""
-			var name = ""
-			var hasW = false
-			var lw: I64 = 0
-			var hasH = false
-			var lh: I64 = 0
-			var enc = ""
-			var visible = true
-			var opacity = 1.0
-			var ox: I64 = 0
-			var oy: I64 = 0
-			var hasData = false
-			var data: List[I64] = []
-			var dataErr: ?TilemapError = .None
-			var props: Map[String, PropertyValue] = [:]
-			let objStart = outObjs.Len()
-			var objErr: ?TilemapError = .None
-			var seenMask: U64 = 0u64
-			var extraKeys: ?List[String] = .None
-
-			JsonSkipWs(var cur)
-			if cur.pos < cur.n && cur.bytes[cur.pos] == b'}' {
-				cur.pos += 1
-				JsonLeaveContainer(var cur)
-			} else {
-				for true {
-					let key = try JsonReadString(var cur)
-					try JsonExpectColon(var cur)
-					if key == "type" {
-						if (seenMask & 1u64) != 0u64 {
-							return .Err(TilemapError.BadJson("duplicate JSON key 'type'"))
-						}
-						seenMask |= 1u64
-						hasType = true
-						lType = try JsonExpectStrField(var cur, "type", ctx)
-					} else if key == "name" {
-						if (seenMask & 2u64) != 0u64 {
-							return .Err(TilemapError.BadJson("duplicate JSON key 'name'"))
-						}
-						seenMask |= 2u64
-						name = try JsonExpectStrField(var cur, "name", ctx)
-					} else if key == "width" {
-						if (seenMask & 4u64) != 0u64 {
-							return .Err(TilemapError.BadJson("duplicate JSON key 'width'"))
-						}
-						seenMask |= 4u64
-						hasW = true
-						lw = try JsonExpectIntField(var cur, "width", ctx)
-					} else if key == "height" {
-						if (seenMask & 8u64) != 0u64 {
-							return .Err(TilemapError.BadJson("duplicate JSON key 'height'"))
-						}
-						seenMask |= 8u64
-						hasH = true
-						lh = try JsonExpectIntField(var cur, "height", ctx)
-					} else if key == "encoding" {
-						if (seenMask & 16u64) != 0u64 {
-							return .Err(TilemapError.BadJson("duplicate JSON key 'encoding'"))
-						}
-						seenMask |= 16u64
-						enc = try JsonExpectStrField(var cur, "encoding", ctx)
-					} else if key == "visible" {
-						if (seenMask & 32u64) != 0u64 {
-							return .Err(TilemapError.BadJson("duplicate JSON key 'visible'"))
-						}
-						seenMask |= 32u64
-						visible = try JsonExpectBoolField(var cur, "visible", ctx)
-					} else if key == "opacity" {
-						if (seenMask & 64u64) != 0u64 {
-							return .Err(TilemapError.BadJson("duplicate JSON key 'opacity'"))
-						}
-						seenMask |= 64u64
-						opacity = try JsonExpectNumField(var cur, "opacity", ctx)
-					} else if key == "x" {
-						if (seenMask & 128u64) != 0u64 {
-							return .Err(TilemapError.BadJson("duplicate JSON key 'x'"))
-						}
-						seenMask |= 128u64
-						ox = try JsonExpectIntField(var cur, "x", ctx)
-					} else if key == "y" {
-						if (seenMask & 256u64) != 0u64 {
-							return .Err(TilemapError.BadJson("duplicate JSON key 'y'"))
-						}
-						seenMask |= 256u64
-						oy = try JsonExpectIntField(var cur, "y", ctx)
-					} else if key == "properties" {
-						if (seenMask & 512u64) != 0u64 {
-							return .Err(TilemapError.BadJson("duplicate JSON key 'properties'"))
-						}
-						seenMask |= 512u64
-						props = try ParseJsonProperties(var cur, ctx)
-					} else if key == "data" {
-						if (seenMask & 1024u64) != 0u64 {
-							return .Err(TilemapError.BadJson("duplicate JSON key 'data'"))
-						}
-						seenMask |= 1024u64
-						hasData = true
-						let parsed = try ParseJsonTileDataArray(var cur, capHint, limits.maxTiles, ctx)
-						data = parsed.0
-						dataErr = parsed.1
-					} else if key == "objects" {
-						if (seenMask & 2048u64) != 0u64 {
-							return .Err(TilemapError.BadJson("duplicate JSON key 'objects'"))
-						}
-						seenMask |= 2048u64
-						objErr = try ParseJsonObjectsArray(var cur, limits, name, outObjs, objsByName, ctx)
-					} else {
-						try CheckExtraDupOpt(var extraKeys, key)
-						try JsonSkipValue(var cur)
-					}
-					JsonSkipWs(var cur)
-					if cur.pos >= cur.n {
-						return .Err(TilemapError.BadJson("unterminated layer object"))
-					}
-					let sep = cur.bytes[cur.pos]
-					if sep == b',' {
-						cur.pos += 1
-						continue
-					}
-					if sep == b'}' {
-						cur.pos += 1
-						JsonLeaveContainer(var cur)
-						break
-					}
-					return .Err(TilemapError.BadJson("expected ',' or '}' in layer object"))
-				}
-			}
-
-			let objEnd = outObjs.Len()
-			// Patch layerName if "objects" appeared before "name" in the layer object
-			if objEnd > objStart && name.Len() > 0 && outObjs[objStart].layerName != name {
-				var oi = objStart
-				for oi < objEnd {
-					var o = outObjs[oi]
-					o.layerName = name
-					outObjs.Set(oi, o)
-					if o.name.Len() > 0 {
-						match objsByName.Get(o.name) {
-							.Some(list) => {
-								var k = 0
-								for k < list.Len() {
-									if list[k].id == o.id && list[k].layerName != name {
-										var copy = list[k]
-										copy.layerName = name
-										list.Set(k, copy)
-									}
-									k += 1
-								}
-							}
-							.None => {}
-						}
-					}
-					oi += 1
-				}
-			}
-
-			if outLayers.Len() < limits.maxLayers + 1 {
-				outLayers.Push(PendingLayer{
-					hasType: hasType
-					layerType: lType
-					name: name
-					hasWidth: hasW
-					width: lw
-					hasHeight: hasH
-					height: lh
-					encoding: enc
-					visible: visible
-					opacity: opacity
-					offsetX: ox
-					offsetY: oy
-					hasData: hasData
-					data: data
-					dataErr: dataErr
-					props: props
-					objStart: objStart
-					objEnd: objEnd
-					objErr: objErr
-				})
-			}
-		}
-		li += 1
-		JsonSkipWs(var cur)
-		if cur.pos >= cur.n {
-			return .Err(TilemapError.BadJson("unterminated layers array"))
-		}
-		let sep = cur.bytes[cur.pos]
-		if sep == b',' {
-			cur.pos += 1
-			continue
-		}
-		if sep == b']' {
-			cur.pos += 1
-			JsonLeaveContainer(var cur)
-			return .Ok(firstErr)
-		}
-		return .Err(TilemapError.BadJson("expected ',' or ']' in layers array"))
-	}
-	.Ok(firstErr)
+	.Ok(TileMap{
+		width: width
+		height: height
+		tileWidth: tileWidth
+		tileHeight: tileHeight
+		backgroundColor: backgroundColor
+		invTileW: 1.0 / tileWidth as F64
+		invTileH: 1.0 / tileHeight as F64
+		pow2TileW: IsPowerOfTwoI64(tileWidth)
+		pow2TileH: IsPowerOfTwoI64(tileHeight)
+		firstLayerName: firstLayerName
+		firstLayerData: firstLayerData
+		tileLayers: tileLayers
+		layerNames: layerNames
+		layerData: layerData
+		tileLayerIndex: tileLayerIndex
+		solidLayerIndices: solidLayerIndices
+		solidGids: solidGids
+		objects: objects
+		objectsByName: objectsByName
+		tilesets: tilesets
+		properties: mapProps
+	})
 }
 
 fun ParseTileMapJson(src: String, limits: TilemapLimits) -> TileMap ! TilemapError {
@@ -1366,7 +167,6 @@ fun ParseTileMapJson(src: String, limits: TilemapLimits) -> TileMap ! TilemapErr
 	let objectsByName: Map[String, List[MapObject]] = [:]
 	var seenMask: U64 = 0u64
 	var extraKeys: ?List[String] = .None
-	var deferredMapErr: ?TilemapError = .None
 
 	JsonSkipWs(var cur)
 	if cur.pos < cur.n && cur.bytes[cur.pos] == b'}' {
@@ -1377,79 +177,38 @@ fun ParseTileMapJson(src: String, limits: TilemapLimits) -> TileMap ! TilemapErr
 			let key = try JsonReadString(var cur)
 			try JsonExpectColon(var cur)
 			if key == "orientation" {
-				if (seenMask & 1u64) != 0u64 {
-					return .Err(TilemapError.BadJson("duplicate JSON key 'orientation'"))
-				}
-				seenMask |= 1u64
+				try JsonMarkKeyBit(var seenMask, 1u64, "orientation")
 				orient = try JsonExpectStrField(var cur, "orientation", "map root")
 			} else if key == "infinite" {
-				if (seenMask & 2u64) != 0u64 {
-					return .Err(TilemapError.BadJson("duplicate JSON key 'infinite'"))
-				}
-				seenMask |= 2u64
+				try JsonMarkKeyBit(var seenMask, 2u64, "infinite")
 				infinite = try JsonExpectBoolField(var cur, "infinite", "map root")
 			} else if key == "width" {
-				if (seenMask & 4u64) != 0u64 {
-					return .Err(TilemapError.BadJson("duplicate JSON key 'width'"))
-				}
-				seenMask |= 4u64
+				try JsonMarkKeyBit(var seenMask, 4u64, "width")
 				hasWidth = true
 				width = try JsonExpectIntField(var cur, "width", "map root")
 			} else if key == "height" {
-				if (seenMask & 8u64) != 0u64 {
-					return .Err(TilemapError.BadJson("duplicate JSON key 'height'"))
-				}
-				seenMask |= 8u64
+				try JsonMarkKeyBit(var seenMask, 8u64, "height")
 				hasHeight = true
 				height = try JsonExpectIntField(var cur, "height", "map root")
 			} else if key == "tilewidth" {
-				if (seenMask & 16u64) != 0u64 {
-					return .Err(TilemapError.BadJson("duplicate JSON key 'tilewidth'"))
-				}
-				seenMask |= 16u64
+				try JsonMarkKeyBit(var seenMask, 16u64, "tilewidth")
 				hasTileW = true
 				tileWidth = try JsonExpectIntField(var cur, "tilewidth", "map root")
 			} else if key == "tileheight" {
-				if (seenMask & 32u64) != 0u64 {
-					return .Err(TilemapError.BadJson("duplicate JSON key 'tileheight'"))
-				}
-				seenMask |= 32u64
+				try JsonMarkKeyBit(var seenMask, 32u64, "tileheight")
 				hasTileH = true
 				tileHeight = try JsonExpectIntField(var cur, "tileheight", "map root")
 			} else if key == "backgroundcolor" {
-				if (seenMask & 64u64) != 0u64 {
-					return .Err(TilemapError.BadJson("duplicate JSON key 'backgroundcolor'"))
-				}
-				seenMask |= 64u64
+				try JsonMarkKeyBit(var seenMask, 64u64, "backgroundcolor")
 				backgroundColor = try JsonExpectStrField(var cur, "backgroundcolor", "map root")
 			} else if key == "properties" {
-				if (seenMask & 128u64) != 0u64 {
-					return .Err(TilemapError.BadJson("duplicate JSON key 'properties'"))
-				}
-				seenMask |= 128u64
+				try JsonMarkKeyBit(var seenMask, 128u64, "properties")
 				mapProps = try ParseJsonProperties(var cur, "map root")
 			} else if key == "tilesets" {
-				if (seenMask & 256u64) != 0u64 {
-					return .Err(TilemapError.BadJson("duplicate JSON key 'tilesets'"))
-				}
-				seenMask |= 256u64
-				match ParseJsonTilesetsWithIdCheck(var cur, solidGids) {
-					.Ok(ts) => tilesets = ts
-					.Err(e) => {
-						if e.kind == .BadJson {
-							return .Err(e)
-						}
-						if deferredMapErr.IsNone() {
-							deferredMapErr = .Some(e)
-						}
-						return .Err(e)
-					}
-				}
+				try JsonMarkKeyBit(var seenMask, 256u64, "tilesets")
+				tilesets = try ParseJsonTilesetsWithIdCheck(var cur, solidGids)
 			} else if key == "layers" {
-				if (seenMask & 512u64) != 0u64 {
-					return .Err(TilemapError.BadJson("duplicate JSON key 'layers'"))
-				}
-				seenMask |= 512u64
+				try JsonMarkKeyBit(var seenMask, 512u64, "layers")
 				hasLayers = true
 				var capHint: I64 = 0
 				if hasWidth && hasHeight && width > 0 && height > 0 && width <= limits.maxTiles / height {
@@ -1460,33 +219,21 @@ fun ParseTileMapJson(src: String, limits: TilemapLimits) -> TileMap ! TilemapErr
 				try CheckExtraDupOpt(var extraKeys, key)
 				try JsonSkipValue(var cur)
 			}
-
-			JsonSkipWs(var cur)
-			if cur.pos >= cur.n {
-				return .Err(TilemapError.BadJson("unterminated JSON root object"))
-			}
-			let sep = cur.bytes[cur.pos]
-			if sep == b',' {
-				cur.pos += 1
-				continue
-			}
-			if sep == b'}' {
-				cur.pos += 1
-				JsonLeaveContainer(var cur)
+			if !(try JsonStepSep(
+					var cur,
+					b'}',
+					"unterminated JSON root object",
+					"expected ',' or '}' in JSON root object",
+				)) {
 				break
 			}
-			return .Err(TilemapError.BadJson("expected ',' or '}' in JSON root object"))
 		}
 	}
 
-	// Enforce strict RFC 8259 EOF before reporting semantic map errors
+	// Enforce strict RFC 8259 EOF before reporting semantic map errors.
 	JsonSkipWs(var cur)
 	if cur.pos < cur.n {
 		return .Err(TilemapError.BadJson("trailing content after JSON root object"))
-	}
-
-	if let .Some(e) = deferredMapErr {
-		return .Err(e)
 	}
 	if orient != "orthogonal" {
 		return .Err(TilemapError.BadMap("unsupported orientation '" + orient + "'; only 'orthogonal' is supported"))
@@ -1534,363 +281,18 @@ fun ParseTileMapJson(src: String, limits: TilemapLimits) -> TileMap ! TilemapErr
 	if pendingLayers.Len() > limits.maxLayers {
 		return .Err(TilemapError.LimitExceeded("layer count " + pendingLayers.Len().ToString() + " exceeds maxLayers=" + limits.maxLayers.ToString()))
 	}
-
-	let tileLayers = List[TileLayer].WithCapacity(pendingLayers.Len())
-	let layerNames = List[String].WithCapacity(pendingLayers.Len())
-	let layerData = List[List[I64]].WithCapacity(pendingLayers.Len())
-	let tileLayerIndex: Map[String, I64] = [:]
-	let solidLayerIndices = List[I64].WithCapacity(pendingLayers.Len())
-
-	var i = 0
-	for i < pendingLayers.Len() {
-		let ctx = "layers[" + i.ToString() + "]"
-		let pl = pendingLayers[i]
-		if !pl.hasType {
-			return .Err(TilemapError.BadMap("missing required field 'type' in " + ctx))
-		}
-		if pl.layerType == "tilelayer" {
-			let lw = if pl.hasWidth { pl.width } else { width }
-			let lh = if pl.hasHeight { pl.height } else { height }
-			if lw != width || lh != height {
-				return .Err(TilemapError.BadMap("tilelayer dimensions do not match map dimensions in " + ctx))
-			}
-			if pl.encoding.Len() > 0 && pl.encoding != "csv" {
-				return .Err(TilemapError.BadMap("unsupported tilelayer encoding '" + pl.encoding + "' in " + ctx))
-			}
-			if !pl.hasData {
-				return .Err(TilemapError.BadMap("missing required field 'data' in " + ctx))
-			}
-			if let .Some(e) = pl.dataErr {
-				return .Err(e)
-			}
-			if pl.data.Len() != tileCount {
-				return .Err(TilemapError.BadMap("tilelayer data length " + pl.data.Len().ToString() + " != expected " +
-					tileCount.ToString() + " in " + ctx))
-			}
-			let isSolid = IsSolidLayerName(pl.name) || HasTrueBoolProp(pl.props, "solid") ||
-				HasTrueBoolProp(pl.props, "collidable")
-			let idx = tileLayers.Len()
-			if pl.name.Len() > 0 && !tileLayerIndex.Has(pl.name) {
-				tileLayerIndex.Set(pl.name, idx)
-			}
-			if isSolid {
-				solidLayerIndices.Push(idx)
-			}
-			layerNames.Push(pl.name)
-			layerData.Push(pl.data)
-			tileLayers.Push(TileLayer{
-				name: pl.name
-				width: width
-				height: height
-				visible: pl.visible
-				opacity: pl.opacity
-				offsetX: pl.offsetX
-				offsetY: pl.offsetY
-				isSolid: isSolid
-				data: pl.data
-				properties: pl.props
-			})
-		} else if pl.layerType == "objectgroup" {
-			if let .Some(e) = pl.objErr {
-				return .Err(e)
-			}
-		} else {
-			return .Err(TilemapError.BadMap("unsupported layer type '" + pl.layerType + "' in " + ctx))
-		}
-		i += 1
-	}
-
-	.Ok(TileMap{
-		width: width
-		height: height
-		tileWidth: tileWidth
-		tileHeight: tileHeight
-		backgroundColor: backgroundColor
-		invTileW: 1.0 / tileWidth as F64
-		invTileH: 1.0 / tileHeight as F64
-		pow2TileW: IsPowerOfTwoI64(tileWidth)
-		pow2TileH: IsPowerOfTwoI64(tileHeight)
-		tileLayers: tileLayers
-		layerNames: layerNames
-		layerData: layerData
-		tileLayerIndex: tileLayerIndex
-		solidLayerIndices: solidLayerIndices
-		solidGids: solidGids
-		objects: objects
-		objectsByName: objectsByName
-		tilesets: tilesets
-		properties: mapProps
-	})
-}
-
-fun ParseJsonTilesetsWithIdCheck(var cur: JsonCursor, solidGids: Map[I64, Bool]) -> List[TilesetRef] ! TilemapError {
-	JsonSkipWs(var cur)
-	if cur.pos >= cur.n || cur.bytes[cur.pos] != b'[' {
-		try JsonSkipValue(var cur)
-		return .Err(TilemapError.BadMap("expected JSON array for map.tilesets"))
-	}
-	try JsonEnterContainer(var cur)
-	cur.pos += 1
-	let out: List[TilesetRef] = []
-	JsonSkipWs(var cur)
-	if cur.pos < cur.n && cur.bytes[cur.pos] == b']' {
-		cur.pos += 1
-		JsonLeaveContainer(var cur)
-		return .Ok(out)
-	}
-	var idx = 0
-	for true {
-		let ctx = "tilesets[" + idx.ToString() + "]"
-		JsonSkipWs(var cur)
-		if cur.pos >= cur.n || cur.bytes[cur.pos] != b'{' {
-			try JsonSkipValue(var cur)
-			return .Err(TilemapError.BadMap("expected JSON object for " + ctx))
-		}
-		try JsonEnterContainer(var cur)
-		cur.pos += 1
-		var hasFirstGid = false
-		var firstGid: I64 = 0
-		var name = ""
-		var source = ""
-		var tw: I64 = 0
-		var th: I64 = 0
-		var count: I64 = 0
-		var cols: I64 = 0
-		let allTileIds: List[I64] = []
-		let solidTileIds: List[I64] = []
-		var seenMask: U64 = 0u64
-		var extraKeys: ?List[String] = .None
-		JsonSkipWs(var cur)
-		if cur.pos < cur.n && cur.bytes[cur.pos] == b'}' {
-			cur.pos += 1
-			JsonLeaveContainer(var cur)
-		} else {
-			for true {
-				let key = try JsonReadString(var cur)
-				try JsonExpectColon(var cur)
-				if key == "firstgid" {
-					if (seenMask & 1u64) != 0u64 {
-						return .Err(TilemapError.BadJson("duplicate JSON key 'firstgid'"))
-					}
-					seenMask |= 1u64
-					hasFirstGid = true
-					firstGid = try JsonExpectIntField(var cur, "firstgid", ctx)
-				} else if key == "name" {
-					if (seenMask & 2u64) != 0u64 {
-						return .Err(TilemapError.BadJson("duplicate JSON key 'name'"))
-					}
-					seenMask |= 2u64
-					name = try JsonExpectStrField(var cur, "name", ctx)
-				} else if key == "source" {
-					if (seenMask & 4u64) != 0u64 {
-						return .Err(TilemapError.BadJson("duplicate JSON key 'source'"))
-					}
-					seenMask |= 4u64
-					source = try JsonExpectStrField(var cur, "source", ctx)
-				} else if key == "tilewidth" {
-					if (seenMask & 8u64) != 0u64 {
-						return .Err(TilemapError.BadJson("duplicate JSON key 'tilewidth'"))
-					}
-					seenMask |= 8u64
-					tw = try JsonExpectIntField(var cur, "tilewidth", ctx)
-				} else if key == "tileheight" {
-					if (seenMask & 16u64) != 0u64 {
-						return .Err(TilemapError.BadJson("duplicate JSON key 'tileheight'"))
-					}
-					seenMask |= 16u64
-					th = try JsonExpectIntField(var cur, "tileheight", ctx)
-				} else if key == "tilecount" {
-					if (seenMask & 32u64) != 0u64 {
-						return .Err(TilemapError.BadJson("duplicate JSON key 'tilecount'"))
-					}
-					seenMask |= 32u64
-					count = try JsonExpectIntField(var cur, "tilecount", ctx)
-				} else if key == "columns" {
-					if (seenMask & 64u64) != 0u64 {
-						return .Err(TilemapError.BadJson("duplicate JSON key 'columns'"))
-					}
-					seenMask |= 64u64
-					cols = try JsonExpectIntField(var cur, "columns", ctx)
-				} else if key == "tiles" {
-					if (seenMask & 128u64) != 0u64 {
-						return .Err(TilemapError.BadJson("duplicate JSON key 'tiles'"))
-					}
-					seenMask |= 128u64
-					try ParseJsonTilesetTilesChecked(var cur, ctx, allTileIds, solidTileIds)
-				} else {
-					try CheckExtraDupOpt(var extraKeys, key)
-					try JsonSkipValue(var cur)
-				}
-				JsonSkipWs(var cur)
-				if cur.pos >= cur.n {
-					return .Err(TilemapError.BadJson("unterminated tileset object"))
-				}
-				let sep = cur.bytes[cur.pos]
-				if sep == b',' {
-					cur.pos += 1
-					continue
-				}
-				if sep == b'}' {
-					cur.pos += 1
-					JsonLeaveContainer(var cur)
-					break
-				}
-				return .Err(TilemapError.BadJson("expected ',' or '}' in tileset object"))
-			}
-		}
-		if !hasFirstGid {
-			return .Err(TilemapError.BadMap("missing required field 'firstgid' in " + ctx))
-		}
-		if firstGid < 1 || firstGid > GID_MAX_U32 {
-			return .Err(TilemapError.BadMap("firstgid out of valid range in " + ctx))
-		}
-		if tw < 0 || th < 0 || count < 0 || cols < 0 {
-			return .Err(TilemapError.BadMap("negative tileset dimensions in " + ctx))
-		}
-		var ai = 0
-		for ai < allTileIds.Len() {
-			let tid = allTileIds[ai]
-			if tid < 0 || tid > GID_MAX_U32 - firstGid {
-				return .Err(TilemapError.BadMap("tile id out of valid range in " + ctx))
-			}
-			ai += 1
-		}
-		var si = 0
-		for si < solidTileIds.Len() {
-			solidGids.Set(firstGid + solidTileIds[si], true)
-			si += 1
-		}
-		out.Push(TilesetRef{
-			firstGid: firstGid
-			name: name
-			source: source
-			tileWidth: tw
-			tileHeight: th
-			tileCount: count
-			columns: cols
-		})
-		idx += 1
-		JsonSkipWs(var cur)
-		if cur.pos >= cur.n {
-			return .Err(TilemapError.BadJson("unterminated tilesets array"))
-		}
-		let sep = cur.bytes[cur.pos]
-		if sep == b',' {
-			cur.pos += 1
-			continue
-		}
-		if sep == b']' {
-			cur.pos += 1
-			JsonLeaveContainer(var cur)
-			return .Ok(out)
-		}
-		return .Err(TilemapError.BadJson("expected ',' or ']' in tilesets array"))
-	}
-	.Ok(out)
-}
-
-fun ParseJsonTilesetTilesChecked(
-	var cur: JsonCursor,
-	ctx: String,
-	outAllIds: List[I64],
-	outSolidIds: List[I64],
-) -> Unit ! TilemapError {
-	JsonSkipWs(var cur)
-	if cur.pos >= cur.n || cur.bytes[cur.pos] != b'[' {
-		try JsonSkipValue(var cur)
-		return .Err(TilemapError.BadMap("expected JSON array for " + ctx + ".tiles"))
-	}
-	try JsonEnterContainer(var cur)
-	cur.pos += 1
-	JsonSkipWs(var cur)
-	if cur.pos < cur.n && cur.bytes[cur.pos] == b']' {
-		cur.pos += 1
-		JsonLeaveContainer(var cur)
-		return .Ok(.())
-	}
-	var j = 0
-	for true {
-		let tCtx = ctx + ".tiles[" + j.ToString() + "]"
-		JsonSkipWs(var cur)
-		if cur.pos >= cur.n || cur.bytes[cur.pos] != b'{' {
-			try JsonSkipValue(var cur)
-			return .Err(TilemapError.BadMap("expected JSON object for " + tCtx))
-		}
-		try JsonEnterContainer(var cur)
-		cur.pos += 1
-		var hasId = false
-		var tid: I64 = 0
-		var isSolid = false
-		var seenMask: U64 = 0u64
-		var extraKeys: ?List[String] = .None
-		JsonSkipWs(var cur)
-		if cur.pos < cur.n && cur.bytes[cur.pos] == b'}' {
-			cur.pos += 1
-			JsonLeaveContainer(var cur)
-		} else {
-			for true {
-				let key = try JsonReadString(var cur)
-				try JsonExpectColon(var cur)
-				if key == "id" {
-					if (seenMask & 1u64) != 0u64 {
-						return .Err(TilemapError.BadJson("duplicate JSON key 'id'"))
-					}
-					seenMask |= 1u64
-					hasId = true
-					tid = try JsonExpectIntField(var cur, "id", tCtx)
-				} else if key == "properties" {
-					if (seenMask & 2u64) != 0u64 {
-						return .Err(TilemapError.BadJson("duplicate JSON key 'properties'"))
-					}
-					seenMask |= 2u64
-					let tProps = try ParseJsonProperties(var cur, tCtx)
-					if HasTrueBoolProp(tProps, "solid") || HasTrueBoolProp(tProps, "collidable") {
-						isSolid = true
-					}
-				} else {
-					try CheckExtraDupOpt(var extraKeys, key)
-					try JsonSkipValue(var cur)
-				}
-				JsonSkipWs(var cur)
-				if cur.pos >= cur.n {
-					return .Err(TilemapError.BadJson("unterminated tile object"))
-				}
-				let sep = cur.bytes[cur.pos]
-				if sep == b',' {
-					cur.pos += 1
-					continue
-				}
-				if sep == b'}' {
-					cur.pos += 1
-					JsonLeaveContainer(var cur)
-					break
-				}
-				return .Err(TilemapError.BadJson("expected ',' or '}' in tile object"))
-			}
-		}
-		if !hasId {
-			return .Err(TilemapError.BadMap("missing required field 'id' in " + tCtx))
-		}
-		outAllIds.Push(tid)
-		if isSolid {
-			outSolidIds.Push(tid)
-		}
-		j += 1
-		JsonSkipWs(var cur)
-		if cur.pos >= cur.n {
-			return .Err(TilemapError.BadJson("unterminated tiles array"))
-		}
-		let sep = cur.bytes[cur.pos]
-		if sep == b',' {
-			cur.pos += 1
-			continue
-		}
-		if sep == b']' {
-			cur.pos += 1
-			JsonLeaveContainer(var cur)
-			return .Ok(.())
-		}
-		return .Err(TilemapError.BadJson("expected ',' or ']' in tiles array"))
-	}
-	.Ok(.())
+	BuildTileMapFromPendingLayers(
+		width,
+		height,
+		tileWidth,
+		tileHeight,
+		tileCount,
+		backgroundColor,
+		pendingLayers,
+		solidGids,
+		objects,
+		objectsByName,
+		tilesets,
+		mapProps,
+	)
 }

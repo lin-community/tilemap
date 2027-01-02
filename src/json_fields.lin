@@ -1,0 +1,242 @@
+//! JSON container delimiters, duplicate-key guards, value skipping, and typed field readers.
+
+import core.math
+
+@Inline
+fun JsonExpectColon(var cur: JsonCursor) -> Unit ! TilemapError {
+	JsonSkipWs(var cur)
+	if cur.pos >= cur.n || cur.bytes[cur.pos] != b':' {
+		return .Err(TilemapError.BadJson("expected ':' after JSON object key"))
+	}
+	cur.pos += 1
+	.Ok(.())
+}
+
+@Inline
+fun JsonStepSep(var cur: JsonCursor, closeByte: U8, untermMsg: String, expectMsg: String) -> Bool ! TilemapError {
+	JsonSkipWs(var cur)
+	if cur.pos >= cur.n {
+		return .Err(TilemapError.BadJson(untermMsg))
+	}
+	let sep = cur.bytes[cur.pos]
+	if sep == b',' {
+		cur.pos += 1
+		return .Ok(true)
+	}
+	if sep == closeByte {
+		cur.pos += 1
+		JsonLeaveContainer(var cur)
+		return .Ok(false)
+	}
+	.Err(TilemapError.BadJson(expectMsg))
+}
+
+@Inline
+fun JsonMarkKeyBit(var seenMask: U64, bit: U64, key: String) -> Unit ! TilemapError {
+	if (seenMask & bit) != 0u64 {
+		return .Err(TilemapError.BadJson("duplicate JSON key '" + key + "'"))
+	}
+	seenMask |= bit
+	.Ok(.())
+}
+
+fun JsonSkipArray(var cur: JsonCursor) -> Unit ! TilemapError {
+	try JsonEnterContainer(var cur)
+	cur.pos += 1
+	JsonSkipWs(var cur)
+	if cur.pos < cur.n && cur.bytes[cur.pos] == b']' {
+		cur.pos += 1
+		JsonLeaveContainer(var cur)
+		return .Ok(.())
+	}
+	for true {
+		try JsonSkipValue(var cur)
+		if !(try JsonStepSep(var cur, b']', "unterminated JSON array", "expected ',' or ']' in JSON array")) {
+			return .Ok(.())
+		}
+	}
+	.Ok(.())
+}
+
+fun JsonSkipObject(var cur: JsonCursor) -> Unit ! TilemapError {
+	try JsonEnterContainer(var cur)
+	cur.pos += 1
+	JsonSkipWs(var cur)
+	if cur.pos < cur.n && cur.bytes[cur.pos] == b'}' {
+		cur.pos += 1
+		JsonLeaveContainer(var cur)
+		return .Ok(.())
+	}
+	let seen: Map[String, Bool] = [:]
+	for true {
+		let key = try JsonReadString(var cur)
+		if seen.Has(key) {
+			return .Err(TilemapError.BadJson("duplicate JSON key '" + key + "'"))
+		}
+		seen.Set(key, true)
+		try JsonExpectColon(var cur)
+		try JsonSkipValue(var cur)
+		if !(try JsonStepSep(var cur, b'}', "unterminated JSON object", "expected ',' or '}' in JSON object")) {
+			return .Ok(.())
+		}
+	}
+	.Ok(.())
+}
+
+/// Validates and skips any RFC 8259 JSON value, enforcing `maxDepth` and duplicate-key rejection.
+fun JsonSkipValue(var cur: JsonCursor) -> Unit ! TilemapError {
+	JsonSkipWs(var cur)
+	if cur.pos >= cur.n {
+		return .Err(TilemapError.BadJson("unexpected EOF while parsing JSON value"))
+	}
+	let b = cur.bytes[cur.pos]
+	if b == b'"' {
+		_ = try JsonReadString(var cur)
+		return .Ok(.())
+	}
+	if b == b't' || b == b'f' {
+		_ = try JsonReadBool(var cur)
+		return .Ok(.())
+	}
+	if b == b'n' {
+		try JsonReadNull(var cur)
+		return .Ok(.())
+	}
+	if b == b'-' || (b >= b'0' && b <= b'9') {
+		_ = try JsonReadNumber(var cur)
+		return .Ok(.())
+	}
+	if b == b'[' {
+		return JsonSkipArray(var cur)
+	}
+	if b == b'{' {
+		return JsonSkipObject(var cur)
+	}
+	.Err(TilemapError.BadJson("unexpected character in JSON value"))
+}
+
+fun CheckExtraDupOpt(var extrasOpt: ?List[String], key: String) -> Unit ! TilemapError {
+	match extrasOpt {
+		.Some(extras) => {
+			var i = 0
+			let n = extras.Len()
+			for i < n {
+				if extras[i] == key {
+					return .Err(TilemapError.BadJson("duplicate JSON key '" + key + "'"))
+				}
+				i += 1
+			}
+			extras.Push(key)
+		}
+		.None => {
+			extrasOpt = .Some([key])
+		}
+	}
+	.Ok(.())
+}
+
+/// Reads a JSON field expected to be a string; valid non-string JSON produces `.BadMap`, invalid JSON produces `.BadJson`.
+fun JsonExpectStrField(var cur: JsonCursor, key: String, ctx: String) -> String ! TilemapError {
+	JsonSkipWs(var cur)
+	if cur.pos < cur.n && cur.bytes[cur.pos] == b'"' {
+		return JsonReadString(var cur)
+	}
+	try JsonSkipValue(var cur)
+	.Err(TilemapError.BadMap("field '" + key + "' must be a string in " + ctx))
+}
+
+@Inline
+@NoGC
+fun JsonTryFastUInt(var cur: JsonCursor) -> ?I64 {
+	let bytes = cur.bytes
+	let n = bytes.Len()
+	let p = cur.pos
+	if p >= n {
+		return .None
+	}
+	let b = bytes[p]
+	if b == b'0' {
+		if p + 1 >= n {
+			cur.pos = p + 1
+			return .Some(0)
+		}
+		let next = bytes[p + 1]
+		if next != b'.' && next != b'e' && next != b'E' && (next < b'0' || next > b'9') {
+			cur.pos = p + 1
+			return .Some(0)
+		}
+		return .None
+	}
+	if b < b'1' || b > b'9' {
+		return .None
+	}
+	var acc: I64 = (b - b'0') as I64
+	var q = p + 1
+	for q < n {
+		let c = bytes[q]
+		if c < b'0' || c > b'9' {
+			if c == b'.' || c == b'e' || c == b'E' {
+				return .None
+			}
+			break
+		}
+		let d = (c - b'0') as I64
+		if acc > I64_MAX_DIV10 || (acc == I64_MAX_DIV10 && d > 7) {
+			return .None
+		}
+		acc = acc * 10 + d
+		q += 1
+	}
+	cur.pos = q
+	.Some(acc)
+}
+
+fun JsonExpectIntField(var cur: JsonCursor, key: String, ctx: String) -> I64 ! TilemapError {
+	JsonSkipWs(var cur)
+	if let .Some(v) = JsonTryFastUInt(var cur) {
+		return .Ok(v)
+	}
+	if cur.pos < cur.n {
+		let b = cur.bytes[cur.pos]
+		if b == b'-' || (b >= b'0' && b <= b'9') {
+			match try JsonReadNumber(var cur) {
+				.Int(v) => return .Ok(v)
+				.Float(_) => return .Err(TilemapError.BadMap("field '" + key + "' must be an integer in " + ctx))
+			}
+		}
+	}
+	try JsonSkipValue(var cur)
+	.Err(TilemapError.BadMap("field '" + key + "' must be an integer in " + ctx))
+}
+
+fun JsonExpectNumField(var cur: JsonCursor, key: String, ctx: String) -> F64 ! TilemapError {
+	JsonSkipWs(var cur)
+	if let .Some(v) = JsonTryFastUInt(var cur) {
+		return .Ok(v as F64)
+	}
+	if cur.pos < cur.n {
+		let b = cur.bytes[cur.pos]
+		if b == b'-' || (b >= b'0' && b <= b'9') {
+			match try JsonReadNumber(var cur) {
+				.Int(v) => return .Ok(v as F64)
+				.Float(f) => {
+					if !math.IsFinite(f) {
+						return .Err(TilemapError.BadMap("field '" + key + "' must be finite in " + ctx))
+					}
+					return .Ok(f)
+				}
+			}
+		}
+	}
+	try JsonSkipValue(var cur)
+	.Err(TilemapError.BadMap("field '" + key + "' must be a number in " + ctx))
+}
+
+fun JsonExpectBoolField(var cur: JsonCursor, key: String, ctx: String) -> Bool ! TilemapError {
+	JsonSkipWs(var cur)
+	if cur.pos < cur.n && (cur.bytes[cur.pos] == b't' || cur.bytes[cur.pos] == b'f') {
+		return JsonReadBool(var cur)
+	}
+	try JsonSkipValue(var cur)
+	.Err(TilemapError.BadMap("field '" + key + "' must be a boolean in " + ctx))
+}

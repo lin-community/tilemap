@@ -1,0 +1,185 @@
+//! Streaming Tiled JSON `"layers"` array parser.
+
+struct PendingLayer {
+	hasType: Bool
+	layerType: String
+	name: String
+	hasWidth: Bool
+	width: I64
+	hasHeight: Bool
+	height: I64
+	encoding: String
+	visible: Bool
+	opacity: F64
+	offsetX: I64
+	offsetY: I64
+	hasData: Bool
+	data: List[I64]
+	dataErr: ?TilemapError
+	props: Map[String, PropertyValue]
+	objStart: I64
+	objEnd: I64
+	objErr: ?TilemapError
+}
+
+fun ParseJsonLayerEntry(
+	var cur: JsonCursor,
+	limits: TilemapLimits,
+	capHint: I64,
+	ctx: String,
+	outLayers: List[PendingLayer],
+	outObjs: List[MapObject],
+	objsByName: Map[String, List[MapObject]],
+) -> Unit ! TilemapError {
+	try JsonEnterContainer(var cur)
+	cur.pos += 1
+	var hasType = false
+	var lType = ""
+	var name = ""
+	var hasW = false
+	var lw: I64 = 0
+	var hasH = false
+	var lh: I64 = 0
+	var enc = ""
+	var visible = true
+	var opacity = 1.0
+	var ox: I64 = 0
+	var oy: I64 = 0
+	var hasData = false
+	var data: List[I64] = []
+	var dataErr: ?TilemapError = .None
+	var props: Map[String, PropertyValue] = [:]
+	let objStart = outObjs.Len()
+	var objErr: ?TilemapError = .None
+	var seenMask: U64 = 0u64
+	var extraKeys: ?List[String] = .None
+
+	JsonSkipWs(var cur)
+	if cur.pos < cur.n && cur.bytes[cur.pos] == b'}' {
+		cur.pos += 1
+		JsonLeaveContainer(var cur)
+	} else {
+		for true {
+			let key = try JsonReadString(var cur)
+			try JsonExpectColon(var cur)
+			if key == "type" {
+				try JsonMarkKeyBit(var seenMask, 1u64, "type")
+				hasType = true
+				lType = try JsonExpectStrField(var cur, "type", ctx)
+			} else if key == "name" {
+				try JsonMarkKeyBit(var seenMask, 2u64, "name")
+				name = try JsonExpectStrField(var cur, "name", ctx)
+			} else if key == "width" {
+				try JsonMarkKeyBit(var seenMask, 4u64, "width")
+				hasW = true
+				lw = try JsonExpectIntField(var cur, "width", ctx)
+			} else if key == "height" {
+				try JsonMarkKeyBit(var seenMask, 8u64, "height")
+				hasH = true
+				lh = try JsonExpectIntField(var cur, "height", ctx)
+			} else if key == "encoding" {
+				try JsonMarkKeyBit(var seenMask, 16u64, "encoding")
+				enc = try JsonExpectStrField(var cur, "encoding", ctx)
+			} else if key == "visible" {
+				try JsonMarkKeyBit(var seenMask, 32u64, "visible")
+				visible = try JsonExpectBoolField(var cur, "visible", ctx)
+			} else if key == "opacity" {
+				try JsonMarkKeyBit(var seenMask, 64u64, "opacity")
+				opacity = try JsonExpectNumField(var cur, "opacity", ctx)
+			} else if key == "x" {
+				try JsonMarkKeyBit(var seenMask, 128u64, "x")
+				ox = try JsonExpectIntField(var cur, "x", ctx)
+			} else if key == "y" {
+				try JsonMarkKeyBit(var seenMask, 256u64, "y")
+				oy = try JsonExpectIntField(var cur, "y", ctx)
+			} else if key == "properties" {
+				try JsonMarkKeyBit(var seenMask, 512u64, "properties")
+				props = try ParseJsonProperties(var cur, ctx)
+			} else if key == "data" {
+				try JsonMarkKeyBit(var seenMask, 1024u64, "data")
+				hasData = true
+				let parsed = try ParseJsonTileDataArray(var cur, capHint, limits.maxTiles, ctx)
+				data = parsed.0
+				dataErr = parsed.1
+			} else if key == "objects" {
+				try JsonMarkKeyBit(var seenMask, 2048u64, "objects")
+				objErr = try ParseJsonObjectsArray(var cur, limits, name, outObjs, objsByName, ctx)
+			} else {
+				try CheckExtraDupOpt(var extraKeys, key)
+				try JsonSkipValue(var cur)
+			}
+			if !(try JsonStepSep(var cur, b'}', "unterminated layer object", "expected ',' or '}' in layer object")) {
+				break
+			}
+		}
+	}
+
+	let objEnd = outObjs.Len()
+	PatchObjectLayerNames(outObjs, objsByName, objStart, objEnd, name)
+	if outLayers.Len() < limits.maxLayers + 1 {
+		outLayers.Push(PendingLayer{
+			hasType: hasType
+			layerType: lType
+			name: name
+			hasWidth: hasW
+			width: lw
+			hasHeight: hasH
+			height: lh
+			encoding: enc
+			visible: visible
+			opacity: opacity
+			offsetX: ox
+			offsetY: oy
+			hasData: hasData
+			data: data
+			dataErr: dataErr
+			props: props
+			objStart: objStart
+			objEnd: objEnd
+			objErr: objErr
+		})
+	}
+	.Ok(.())
+}
+
+fun ParseJsonLayers(
+	var cur: JsonCursor,
+	limits: TilemapLimits,
+	capHint: I64,
+	outLayers: List[PendingLayer],
+	outObjs: List[MapObject],
+	objsByName: Map[String, List[MapObject]],
+) -> ?TilemapError ! TilemapError {
+	JsonSkipWs(var cur)
+	if cur.pos >= cur.n || cur.bytes[cur.pos] != b'[' {
+		try JsonSkipValue(var cur)
+		return .Ok(.Some(TilemapError.BadMap("expected JSON array for map.layers")))
+	}
+	try JsonEnterContainer(var cur)
+	cur.pos += 1
+	JsonSkipWs(var cur)
+	if cur.pos < cur.n && cur.bytes[cur.pos] == b']' {
+		cur.pos += 1
+		JsonLeaveContainer(var cur)
+		return .Ok(.None)
+	}
+	var firstErr: ?TilemapError = .None
+	var li = 0
+	for true {
+		let ctx = "layers[" + li.ToString() + "]"
+		JsonSkipWs(var cur)
+		if cur.pos >= cur.n || cur.bytes[cur.pos] != b'{' {
+			try JsonSkipValue(var cur)
+			if firstErr.IsNone() {
+				firstErr = .Some(TilemapError.BadMap("expected JSON object for " + ctx))
+			}
+		} else {
+			try ParseJsonLayerEntry(var cur, limits, capHint, ctx, outLayers, outObjs, objsByName)
+		}
+		li += 1
+		if !(try JsonStepSep(var cur, b']', "unterminated layers array", "expected ',' or ']' in layers array")) {
+			return .Ok(firstErr)
+		}
+	}
+	.Ok(firstErr)
+}

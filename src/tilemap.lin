@@ -16,6 +16,8 @@ pub struct TileMap {
 	invTileH: F64 = 0.0
 	pow2TileW: Bool = false
 	pow2TileH: Bool = false
+	firstLayerName: String = ""
+	firstLayerData: List[I64] = []
 	tileLayers: List[TileLayer]
 	layerNames: List[String] = []
 	layerData: List[List[I64]] = []
@@ -45,32 +47,30 @@ fun SafeFloorToI64(v: F64) -> I64 {
 
 @Inline
 @NoGC
-fun FastFloorFiniteToI64(v: F64) -> I64 {
-	if v <= -MAX_EXACT_SAFE_COORD {
-		return -4503599627370495
+fun ClampFloorPositive(v: F64) -> I64 {
+	if v <= 0.0 {
+		return 0
 	}
 	if v >= MAX_EXACT_SAFE_COORD {
 		return 4503599627370495
 	}
-	math.Floor(v) as I64
+	v as I64
 }
 
 @Inline
 @NoGC
-fun FastCeilFiniteToI64(v: F64) -> I64 {
-	if v <= -MAX_EXACT_SAFE_COORD {
-		return -4503599627370495
+fun ClampCeilBounded(v: F64, bound: I64, boundF: F64) -> I64 {
+	if v >= boundF {
+		return bound
 	}
 	if v >= MAX_EXACT_SAFE_COORD {
 		return 4503599627370495
 	}
-	math.Ceil(v) as I64
-}
-
-@Inline
-@NoGC
-fun IsPowerOfTwoI64(v: I64) -> Bool {
-	v > 0 && (v & v - 1) == 0
+	let t = v as I64
+	if t as F64 < v {
+		return t + 1
+	}
+	t
 }
 
 def TileMap {
@@ -159,8 +159,8 @@ def TileMap {
 		if tx < 0 || ty < 0 || tx >= self.width || ty >= self.height || layer.Len() == 0 {
 			return 0
 		}
-		if self.layerNames.Len() > 0 && self.layerNames[0] == layer {
-			return self.layerData[0][ty * self.width + tx]
+		if self.firstLayerName == layer {
+			return self.firstLayerData[ty * self.width + tx]
 		}
 		self.TileAtSlow(layer, tx, ty)
 	}
@@ -299,15 +299,7 @@ def TileMap {
 	@Inline
 	@NoGC
 	pub fun VisibleRange(self, camX: F64, camY: F64, viewW: F64, viewH: F64) -> TileRect {
-		if viewW <= 0.0 || viewH <= 0.0 {
-			return TileRect{
-				minTx: 0
-				minTy: 0
-				maxTx: 0
-				maxTy: 0
-			}
-		}
-		if !math.IsFinite(camX) || !math.IsFinite(camY) || !math.IsFinite(viewW) || !math.IsFinite(viewH) {
+		if !(viewW > 0.0) || !(viewH > 0.0) {
 			return TileRect{
 				minTx: 0
 				minTy: 0
@@ -317,7 +309,7 @@ def TileMap {
 		}
 		let right = camX + viewW
 		let bottom = camY + viewH
-		if !math.IsFinite(right) || !math.IsFinite(bottom) {
+		if right - right + (bottom - bottom) != 0.0 {
 			return TileRect{
 				minTx: 0
 				minTy: 0
@@ -325,40 +317,48 @@ def TileMap {
 				maxTy: 0
 			}
 		}
-		var minTx: I64 = 0
-		var maxTx: I64 = 0
-		if self.pow2TileW {
-			let invW = self.invTileW
-			minTx = FastFloorFiniteToI64(camX * invW)
-			maxTx = FastCeilFiniteToI64(right * invW)
+		let minTxF = if self.pow2TileW {
+			camX * self.invTileW
 		} else {
-			let tw = self.tileWidth as F64
-			minTx = FastFloorFiniteToI64(camX / tw)
-			maxTx = FastCeilFiniteToI64(right / tw)
+			camX / self.tileWidth as F64
 		}
-		var minTy: I64 = 0
-		var maxTy: I64 = 0
-		if self.pow2TileH {
-			let invH = self.invTileH
-			minTy = FastFloorFiniteToI64(camY * invH)
-			maxTy = FastCeilFiniteToI64(bottom * invH)
+		let maxTxF = if self.pow2TileW {
+			right * self.invTileW
 		} else {
-			let th = self.tileHeight as F64
-			minTy = FastFloorFiniteToI64(camY / th)
-			maxTy = FastCeilFiniteToI64(bottom / th)
+			right / self.tileWidth as F64
 		}
-		if minTx < 0 {
-			minTx = 0
+		let wF = self.width as F64
+		if maxTxF <= 0.0 || minTxF >= wF {
+			return TileRect{
+				minTx: 0
+				minTy: 0
+				maxTx: 0
+				maxTy: 0
+			}
 		}
-		if minTy < 0 {
-			minTy = 0
+		let minTyF = if self.pow2TileH {
+			camY * self.invTileH
+		} else {
+			camY / self.tileHeight as F64
 		}
-		if maxTx > self.width {
-			maxTx = self.width
+		let maxTyF = if self.pow2TileH {
+			bottom * self.invTileH
+		} else {
+			bottom / self.tileHeight as F64
 		}
-		if maxTy > self.height {
-			maxTy = self.height
+		let hF = self.height as F64
+		if maxTyF <= 0.0 || minTyF >= hF {
+			return TileRect{
+				minTx: 0
+				minTy: 0
+				maxTx: 0
+				maxTy: 0
+			}
 		}
+		let minTx = ClampFloorPositive(minTxF)
+		let maxTx = ClampCeilBounded(maxTxF, self.width, wF)
+		let minTy = ClampFloorPositive(minTyF)
+		let maxTy = ClampCeilBounded(maxTyF, self.height, hF)
 		if minTx >= maxTx || minTy >= maxTy {
 			return TileRect{
 				minTx: 0

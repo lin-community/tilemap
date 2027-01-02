@@ -14,7 +14,7 @@ Add `tilemap` to your `lin.toml` (requires [Lin](https://github.com/linlang-dev/
 
 ```toml
 [dependencies]
-"lin-community/tilemap" = "0.1.5"
+"lin-community/tilemap" = "0.1.7"
 ```
 
 ## Quick Start
@@ -88,25 +88,26 @@ A tile cell `(tx, ty)` is considered solid (`IsSolid(tx, ty) == true`) when eith
 
 ## Performance Baselines
 
-Measured on `Lin 0.22.0-rc.1` (Apple Silicon `aarch64-macos`) using `lin bench --opt speed --samples 5 --time 300ms .` (`0.1.4 -> 0.1.5`, `0 unsafe`):
+Measured on `Lin 0.22.0` (Apple Silicon `aarch64-macos`) using `lin bench --opt speed --time 100ms --samples 3 --compare pre_opt .` (`0.1.6 -> 0.1.7`, `0 unsafe`):
 
-| Benchmark | Workload | `0.1.4` Median | `0.1.5` Median | Speedup | Throughput | B/op | allocs/op |
+| Benchmark | Workload | `0.1.6` Median | `0.1.7` Median | Delta | Throughput | B/op | allocs/op |
 | :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `BenchParseTilemap256` | Parse 256×256 orthogonal JSON (2 tile layers + 256 objects) | `20.4 ms` (`7.3 MB / 2427a`) | `1.8 ms` | **11.3×** | `163.8 MB/s` | `1.2 MB` | `337` |
-| `BenchObjectsNamed` | 2 pre-indexed `ObjectsNamedInto` calls on 512 objects | `1.7 us` | `269.0 ns` | **6.32×** | - | `0 B` | `0` |
-| `BenchTileAt10k` | 10,000 `TileAt("ground", tx, ty)` lookups | `321.7 us` | `124.1 us` | **2.59×** | - | `0 B` | `0` |
-| `BenchVisibleRange` | 1,000 `VisibleRange` culls (incl. negative cameras) | `35.1 us` | `27.6 us` | **1.27×** | - | `0 B` | `0` |
+| `BenchParseTilemap256` | Parse 256×256 orthogonal JSON (2 tile layers + 256 objects) | `2.2 ms` (`337a`) | `1.8 ms` | **-16.9%** | `161.5 MB/s` | `1.2 MB` | `328` |
+| `BenchTileAt10k` | 10,000 `TileAt("ground", tx, ty)` lookups | `157.8 us` | `123.5 us` | **-21.7%** | - | `0 B` | `0` |
+| `BenchVisibleRange` | 1,000 `VisibleRange` culls (incl. negative cameras) | `33.4 us` | `24.0 us` | **-28.2%** | - | `0 B` | `0` |
+| `BenchObjectsNamed` | 2 pre-indexed `ObjectsNamedInto` calls on 512 objects | `319.2 ns` | `312.9 ns` | **-2.0%** | - | `0 B` | `0` |
 
-> Note: `BenchParseTilemap256` runs our strict zero-DOM RFC 8259 streaming parser (`allowDuplicateKeys: false`, `maxDepth: 128`, `0 unsafe`), eliminating intermediate DOM allocations (`7.3 MB -> 1.2 MB`, `2427 -> 337` allocs); all query and culling hot paths run with `0` heap allocations.
+> Note: `BenchParseTilemap256` runs our strict zero-DOM RFC 8259 streaming parser (`allowDuplicateKeys: false`, `maxDepth: 128`, `0 unsafe`) with batched GID ingestion; all query and culling hot paths run with `0` heap allocations.
 
 ## Development & Verification
 
 ```bash
 lin fmt --check .
-lin check --deny-warnings .
+lin check --deny-warnings --include-tests .
 lin test --no-cache -v .
+lin test --no-cache --opt speed -v .
 lin test --no-cache --race -v .
-lin bench . --samples 5 --time 200ms
+lin bench --opt speed --samples 3 --time 100ms .
 ```
 
 ## Known Limitations

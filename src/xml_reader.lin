@@ -1,0 +1,333 @@
+//! Bounded XML DOM reader and entity decoder for `.tmx` parsing.
+
+import std.strings
+
+struct XmlAttr {
+	name: String
+	value: String
+}
+
+struct XmlNode {
+	tag: String
+	attrs: List[XmlAttr]
+	text: String
+	children: List[XmlNode]
+}
+
+def XmlNode {
+	fun Attr(self, key: String) -> ?String {
+		var i = 0
+		for i < self.attrs.Len() {
+			if self.attrs[i].name == key {
+				return .Some(self.attrs[i].value)
+			}
+			i += 1
+		}
+		.None
+	}
+}
+
+struct XmlCursor {
+	src: String
+	bytes: Slice[U8]
+	n: I64
+	pos: I64
+	maxDepth: I64
+}
+
+@Inline
+@NoGC
+fun XmlIsWs(b: U8) -> Bool {
+	b == b' ' || b == b'\t' || b == b'\r' || b == b'\n'
+}
+
+@Inline
+@NoGC
+fun XmlIsNameChar(b: U8) -> Bool {
+	(b >= b'a' && b <= b'z') || (b >= b'A' && b <= b'Z') || (b >= b'0' && b <= b'9') ||
+		b == b'_' || b == b'-' || b == b':' || b == b'.'
+}
+
+@Inline
+@NoGC
+fun XmlSkipWs(var cur: XmlCursor) {
+	let bytes = cur.bytes
+	let n = bytes.Len()
+	var p = cur.pos
+	for p < n && XmlIsWs(bytes[p]) {
+		p += 1
+	}
+	cur.pos = p
+}
+
+fun XmlStartsWith(cur: XmlCursor, pat: String) -> Bool {
+	let plen = pat.Len()
+	if cur.n - cur.pos < plen {
+		return false
+	}
+	var i = 0
+	for i < plen {
+		if cur.bytes[cur.pos + i] != pat.ByteAt(i) {
+			return false
+		}
+		i += 1
+	}
+	true
+}
+
+fun AppendXmlCodepoint(sb: StringBuilder, cp: I64) -> Unit ! TilemapError {
+	if cp <= 0 || cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF) {
+		return .Err(TilemapError.BadMap("bad XML numeric character reference"))
+	}
+	AppendUtf8Raw(sb, cp)
+	.Ok(.())
+}
+
+fun DecodeXmlNumericEntity(ent: String, sb: StringBuilder) -> Unit ! TilemapError {
+	if ent.StartsWith("#x") || ent.StartsWith("#X") {
+		let hex = ent.Slice(2, ent.Len())
+		if hex.Len() == 0 {
+			return .Err(TilemapError.BadMap("bad XML hex entity"))
+		}
+		var val: I64 = 0
+		for hi in 0..hex.Len() {
+			let d = HexDigitVal(hex.ByteAt(hi))
+			if d < 0 {
+				return .Err(TilemapError.BadMap("bad XML hex entity"))
+			}
+			if val > 0x10FFFF {
+				return .Err(TilemapError.BadMap("XML entity out of range"))
+			}
+			val = (val << 4) | d
+		}
+		return AppendXmlCodepoint(sb, val)
+	}
+	let dec = ent.Slice(1, ent.Len())
+	if dec.Len() == 0 {
+		return .Err(TilemapError.BadMap("bad XML decimal entity"))
+	}
+	var val: I64 = 0
+	for di in 0..dec.Len() {
+		let c = dec.ByteAt(di)
+		if c < b'0' || c > b'9' {
+			return .Err(TilemapError.BadMap("bad XML decimal entity"))
+		}
+		if val > 0x10FFFF {
+			return .Err(TilemapError.BadMap("XML entity out of range"))
+		}
+		val = val * 10 + (c - b'0') as I64
+	}
+	AppendXmlCodepoint(sb, val)
+}
+
+fun DecodeXmlEntities(raw: String) -> String ! TilemapError {
+	if raw.IndexOf("&") == .None {
+		return .Ok(raw)
+	}
+	let bytes = raw.Bytes()
+	let n = bytes.Len()
+	let sb = StringBuilder.WithCapacity(n)
+	var i = 0
+	for i < n {
+		if bytes[i] != b'&' {
+			sb.AppendByte(bytes[i])
+			i += 1
+			continue
+		}
+		var semi = i + 1
+		for semi < n && bytes[semi] != b';' && semi - i <= 16 {
+			semi += 1
+		}
+		if semi >= n || bytes[semi] != b';' {
+			return .Err(TilemapError.BadMap("bad XML: unterminated entity reference"))
+		}
+		let ent = raw.Slice(i + 1, semi)
+		if ent == "lt" {
+			sb.AppendByte(b'<')
+		} else if ent == "gt" {
+			sb.AppendByte(b'>')
+		} else if ent == "amp" {
+			sb.AppendByte(b'&')
+		} else if ent == "quot" {
+			sb.AppendByte(b'"')
+		} else if ent == "apos" {
+			sb.AppendByte(b'\'')
+		} else if ent.StartsWith("#") {
+			try DecodeXmlNumericEntity(ent, sb)
+		} else {
+			return .Err(TilemapError.BadMap("bad XML: unknown entity &" + ent + ";"))
+		}
+		i = semi + 1
+	}
+	.Ok(sb.Build())
+}
+
+fun XmlSkipMisc(var cur: XmlCursor) -> Unit ! TilemapError {
+	for true {
+		XmlSkipWs(var cur)
+		if XmlStartsWith(cur, "<!--") {
+			cur.pos += 4
+			var closed = false
+			for cur.n - cur.pos >= 3 {
+				if cur.bytes[cur.pos] == b'-' && cur.bytes[cur.pos + 1] == b'-' && cur.bytes[cur.pos + 2] == b'>' {
+					cur.pos += 3
+					closed = true
+					break
+				}
+				cur.pos += 1
+			}
+			if !closed {
+				return .Err(TilemapError.BadMap("bad XML: unterminated comment"))
+			}
+			continue
+		}
+		if XmlStartsWith(cur, "<?") {
+			cur.pos += 2
+			var closed = false
+			for cur.n - cur.pos >= 2 {
+				if cur.bytes[cur.pos] == b'?' && cur.bytes[cur.pos + 1] == b'>' {
+					cur.pos += 2
+					closed = true
+					break
+				}
+				cur.pos += 1
+			}
+			if !closed {
+				return .Err(TilemapError.BadMap("bad XML: unterminated processing instruction"))
+			}
+			continue
+		}
+		break
+	}
+	.Ok(.())
+}
+
+fun XmlReadName(var cur: XmlCursor) -> String ! TilemapError {
+	let start = cur.pos
+	for cur.pos < cur.n && XmlIsNameChar(cur.bytes[cur.pos]) {
+		cur.pos += 1
+	}
+	if cur.pos == start {
+		return .Err(TilemapError.BadMap("bad XML: expected element or attribute name"))
+	}
+	.Ok(cur.src.Slice(start, cur.pos))
+}
+
+fun XmlParseAttrs(var cur: XmlCursor, tag: String, attrs: List[XmlAttr]) -> Bool ! TilemapError {
+	for true {
+		XmlSkipWs(var cur)
+		if cur.pos >= cur.n {
+			return .Err(TilemapError.BadMap("bad XML: unexpected EOF inside <" + tag + ">"))
+		}
+		if cur.bytes[cur.pos] == b'/' {
+			if cur.pos + 1 >= cur.n || cur.bytes[cur.pos + 1] != b'>' {
+				return .Err(TilemapError.BadMap("bad XML: malformed self-closing tag <" + tag + ">"))
+			}
+			cur.pos += 2
+			return .Ok(true)
+		}
+		if cur.bytes[cur.pos] == b'>' {
+			cur.pos += 1
+			return .Ok(false)
+		}
+		let attrName = try XmlReadName(var cur)
+		XmlSkipWs(var cur)
+		if cur.pos >= cur.n || cur.bytes[cur.pos] != b'=' {
+			return .Err(TilemapError.BadMap("bad XML: expected '=' after attribute '" + attrName + "'"))
+		}
+		cur.pos += 1
+		XmlSkipWs(var cur)
+		if cur.pos >= cur.n || (cur.bytes[cur.pos] != b'"' && cur.bytes[cur.pos] != b'\'') {
+			return .Err(TilemapError.BadMap("bad XML: expected quoted attribute value for '" + attrName + "'"))
+		}
+		let quote = cur.bytes[cur.pos]
+		cur.pos += 1
+		let vStart = cur.pos
+		for cur.pos < cur.n && cur.bytes[cur.pos] != quote {
+			cur.pos += 1
+		}
+		if cur.pos >= cur.n {
+			return .Err(TilemapError.BadMap("bad XML: unterminated attribute value for '" + attrName + "'"))
+		}
+		let rawVal = cur.src.Slice(vStart, cur.pos)
+		cur.pos += 1
+		attrs.Push(XmlAttr{ name: attrName; value: try DecodeXmlEntities(rawVal) })
+	}
+	.Ok(false)
+}
+
+fun XmlParseElement(var cur: XmlCursor, depth: I64) -> XmlNode ! TilemapError {
+	if depth > cur.maxDepth {
+		return .Err(TilemapError.LimitExceeded("XML nesting depth exceeds limit=" + cur.maxDepth.ToString()))
+	}
+	if cur.pos >= cur.n || cur.bytes[cur.pos] != b'<' {
+		return .Err(TilemapError.BadMap("bad XML: expected '<'"))
+	}
+	cur.pos += 1
+	let tag = try XmlReadName(var cur)
+	let attrs: List[XmlAttr] = []
+	if try XmlParseAttrs(var cur, tag, attrs) {
+		return .Ok(XmlNode{
+			tag: tag
+			attrs: attrs
+			text: ""
+			children: []
+		})
+	}
+
+	let children: List[XmlNode] = []
+	let textSb = StringBuilder.New()
+	for true {
+		let tStart = cur.pos
+		for cur.pos < cur.n && cur.bytes[cur.pos] != b'<' {
+			cur.pos += 1
+		}
+		if cur.pos > tStart {
+			textSb.Append(try DecodeXmlEntities(cur.src.Slice(tStart, cur.pos)))
+		}
+		if cur.pos >= cur.n {
+			return .Err(TilemapError.BadMap("bad XML: unclosed tag <" + tag + ">"))
+		}
+		if XmlStartsWith(cur, "<!--") || XmlStartsWith(cur, "<?") {
+			try XmlSkipMisc(var cur)
+			continue
+		}
+		if XmlStartsWith(cur, "</") {
+			cur.pos += 2
+			let closeTag = try XmlReadName(var cur)
+			XmlSkipWs(var cur)
+			if cur.pos >= cur.n || cur.bytes[cur.pos] != b'>' {
+				return .Err(TilemapError.BadMap("bad XML: malformed closing tag </" + closeTag + ">"))
+			}
+			cur.pos += 1
+			if closeTag != tag {
+				return .Err(TilemapError.BadMap("bad XML: mismatched closing tag </" + closeTag + "> for <" + tag + ">"))
+			}
+			break
+		}
+		children.Push(try XmlParseElement(var cur, depth + 1))
+	}
+	.Ok(XmlNode{
+		tag: tag
+		attrs: attrs
+		text: textSb.Build()
+		children: children
+	})
+}
+
+fun ParseXmlDoc(src: String, maxDepth: I64) -> XmlNode ! TilemapError {
+	var cur = XmlCursor{
+		src: src
+		bytes: src.Bytes()
+		n: src.Len()
+		pos: 0
+		maxDepth: maxDepth
+	}
+	try XmlSkipMisc(var cur)
+	let root = try XmlParseElement(var cur, 1)
+	try XmlSkipMisc(var cur)
+	if cur.pos < cur.n {
+		return .Err(TilemapError.BadMap("bad XML: trailing content after root element"))
+	}
+	.Ok(root)
+}

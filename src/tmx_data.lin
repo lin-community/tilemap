@@ -1,0 +1,247 @@
+//! TMX `<data>` layer decoders: XML `<tile>`, CSV, and strict base64 (raw/zlib/gzip).
+
+import gzip
+import std.strings
+
+const B64_DECODE_LUT: Array[I8, 128] = [
+	-1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8,
+	-1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8,
+	-1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, 62i8, -1i8, -1i8, -1i8, 63i8,
+	52i8, 53i8, 54i8, 55i8, 56i8, 57i8, 58i8, 59i8, 60i8, 61i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8,
+	-1i8, 0i8, 1i8, 2i8, 3i8, 4i8, 5i8, 6i8, 7i8, 8i8, 9i8, 10i8, 11i8, 12i8, 13i8, 14i8, 15i8,
+	16i8, 17i8, 18i8, 19i8, 20i8, 21i8, 22i8, 23i8, 24i8, 25i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8,
+	26i8, 27i8, 28i8, 29i8, 30i8, 31i8, 32i8, 33i8, 34i8, 35i8, 36i8, 37i8, 38i8, 39i8, 40i8, 41i8,
+	42i8, 43i8, 44i8, 45i8, 46i8, 47i8, 48i8, 49i8, 50i8, 51i8, -1i8, -1i8, -1i8, -1i8, -1i8,
+]
+
+@Inline
+@NoGC
+fun Base64Val(b: U8) -> I64 {
+	if b >= 128u8 {
+		return -1
+	}
+	B64_DECODE_LUT[b as I64] as I64
+}
+
+fun NextNonWsByte(bytes: Slice[U8], var i: I64, n: I64) -> ?U8 {
+	for i < n && XmlIsWs(bytes[i]) {
+		i += 1
+	}
+	if i >= n {
+		return .None
+	}
+	let b = bytes[i]
+	i += 1
+	.Some(b)
+}
+
+fun DecodeBase64Strict(src: String) -> List[U8] ! TilemapError {
+	let bytes = src.Bytes()
+	let n = bytes.Len()
+	let out = List[U8].WithCapacity(n / 4 * 3 + 3)
+	var i = 0
+	var padDone = false
+	for true {
+		let c0 = match NextNonWsByte(bytes, var i, n) {
+			.Some(b) => b
+			.None => break
+		}
+		if padDone {
+			return .Err(TilemapError.BadMap("bad base64 layer data: invalid padding"))
+		}
+		let c1 = match NextNonWsByte(bytes, var i, n) {
+			.Some(b) => b
+			.None => return .Err(TilemapError.BadMap("bad base64 layer data: length not a multiple of 4"))
+		}
+		let c2 = match NextNonWsByte(bytes, var i, n) {
+			.Some(b) => b
+			.None => return .Err(TilemapError.BadMap("bad base64 layer data: length not a multiple of 4"))
+		}
+		let c3 = match NextNonWsByte(bytes, var i, n) {
+			.Some(b) => b
+			.None => return .Err(TilemapError.BadMap("bad base64 layer data: length not a multiple of 4"))
+		}
+
+		let v0 = Base64Val(c0)
+		let v1 = Base64Val(c1)
+		if v0 < 0 || v1 < 0 {
+			return .Err(TilemapError.BadMap("bad base64 layer data: invalid character"))
+		}
+		out.Push(((v0 << 2) | (v1 >> 4)) as U8)
+		if c2 == b'=' {
+			if c3 != b'=' {
+				return .Err(TilemapError.BadMap("bad base64 layer data: invalid padding"))
+			}
+			padDone = true
+			continue
+		}
+		let v2 = Base64Val(c2)
+		if v2 < 0 {
+			return .Err(TilemapError.BadMap("bad base64 layer data: invalid character"))
+		}
+		out.Push((((v1 & 0x0F) << 4) | (v2 >> 2)) as U8)
+		if c3 == b'=' {
+			padDone = true
+			continue
+		}
+		let v3 = Base64Val(c3)
+		if v3 < 0 {
+			return .Err(TilemapError.BadMap("bad base64 layer data: invalid character"))
+		}
+		out.Push((((v2 & 0x03) << 6) | v3) as U8)
+	}
+	.Ok(out)
+}
+
+fun DecodeTmxXmlTiles(dataNode: XmlNode, expectedLen: I64, comp: String, ctx: String) -> List[I64] ! TilemapError {
+	if comp != "" {
+		return .Err(TilemapError.BadMap("compression requires base64 encoding in " + ctx))
+	}
+	let tiles = List[I64].WithCapacity(expectedLen)
+	for ch in dataNode.children {
+		if ch.tag != "tile" {
+			continue
+		}
+		if tiles.Len() >= expectedLen {
+			return .Err(TilemapError.BadMap("XML tile count exceeds expected " + expectedLen.ToString() + " in " + ctx))
+		}
+		let gid = try XmlOptInt(ch, "gid", 0, ctx + ".tile")
+		if gid < 0 || gid > GID_MAX_U32 {
+			return .Err(TilemapError.BadMap("invalid tile gid in " + ctx))
+		}
+		tiles.Push(gid)
+	}
+	if tiles.Len() != expectedLen {
+		return .Err(TilemapError.BadMap("XML tile count " + tiles.Len().ToString() + " != expected " + expectedLen.ToString() + " in " + ctx))
+	}
+	.Ok(tiles)
+}
+
+fun DecodeTmxCsvTiles(dataNode: XmlNode, expectedLen: I64, comp: String, ctx: String) -> List[I64] ! TilemapError {
+	if comp != "" {
+		return .Err(TilemapError.BadMap("compression not supported for CSV encoding in " + ctx))
+	}
+	let tiles = List[I64].WithCapacity(expectedLen)
+	let bytes = dataNode.text.Bytes()
+	let n = bytes.Len()
+	var p = 0
+	for p < n {
+		for p < n && (XmlIsWs(bytes[p]) || bytes[p] == b',') {
+			p += 1
+		}
+		if p >= n {
+			break
+		}
+		if tiles.Len() >= expectedLen {
+			return .Err(TilemapError.BadMap("CSV tile count exceeds expected " + expectedLen.ToString() + " in " + ctx))
+		}
+		if bytes[p] == b'-' {
+			return .Err(TilemapError.BadMap("invalid CSV tile gid in " + ctx))
+		}
+		if bytes[p] == b'+' {
+			p += 1
+		}
+		if p >= n || bytes[p] < b'0' || bytes[p] > b'9' {
+			return .Err(TilemapError.BadMap("invalid CSV tile gid in " + ctx))
+		}
+		var gid: I64 = 0
+		for p < n && bytes[p] >= b'0' && bytes[p] <= b'9' {
+			gid = gid * 10 + (bytes[p] - b'0') as I64
+			if gid > GID_MAX_U32 {
+				return .Err(TilemapError.BadMap("invalid CSV tile gid in " + ctx))
+			}
+			p += 1
+		}
+		for p < n && XmlIsWs(bytes[p]) {
+			p += 1
+		}
+		if p < n && bytes[p] != b',' {
+			return .Err(TilemapError.BadMap("invalid CSV tile gid in " + ctx))
+		}
+		if p < n && bytes[p] == b',' {
+			p += 1
+		}
+		tiles.Push(gid)
+	}
+	if tiles.Len() != expectedLen {
+		return .Err(TilemapError.BadMap("CSV tile count " + tiles.Len().ToString() + " != expected " + expectedLen.ToString() + " in " + ctx))
+	}
+	.Ok(tiles)
+}
+
+fun DecodeTmxBase64Tiles(dataNode: XmlNode, expectedLen: I64, comp: String, ctx: String) -> List[I64] ! TilemapError {
+	if expectedLen > 9223372036854775807 / 4 {
+		return .Err(TilemapError.LimitExceeded("layer byte size overflows I64 in " + ctx))
+	}
+	let expectedBytes = expectedLen * 4
+	let decoded = try DecodeBase64Strict(dataNode.text)
+	let rawBytes = if comp == "" {
+		decoded
+	} else if comp == "zlib" {
+		match gzip.ZlibDecompressChecked(decoded, expectedBytes) {
+			.Ok(b) => b
+			.Err(e) => {
+				let msg = e.ToString()
+				if msg.Contains("limit") || msg.Contains("exceed") {
+					return .Err(TilemapError.LimitExceeded("zlib layer exceeds expected size in " + ctx + ": " + msg))
+				}
+				return .Err(TilemapError.BadMap("zlib decompression failed in " + ctx + ": " + msg))
+			}
+		}
+	} else if comp == "gzip" {
+		match gzip.GzipDecompressChecked(decoded, expectedBytes) {
+			.Ok(b) => b
+			.Err(e) => {
+				let msg = e.ToString()
+				if msg.Contains("limit") || msg.Contains("exceed") {
+					return .Err(TilemapError.LimitExceeded("gzip layer exceeds expected size in " + ctx + ": " + msg))
+				}
+				return .Err(TilemapError.BadMap("gzip decompression failed in " + ctx + ": " + msg))
+			}
+		}
+	} else {
+		return .Err(TilemapError.BadMap("unsupported tile layer compression '" + comp + "' in " + ctx))
+	}
+	if rawBytes.Len() != expectedBytes {
+		return .Err(TilemapError.BadMap("decoded layer byte length " + rawBytes.Len().ToString() + " != expected " +
+			expectedBytes.ToString() + " in " + ctx))
+	}
+	let tiles = List[I64].WithCapacity(expectedLen)
+	let raw = rawBytes.AsSlice()
+	var batch: Array[I64, 64] = [
+		0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+		0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+		0, 0,
+	]
+	var batchLen: I64 = 0
+	var i = 0
+	for i < expectedLen {
+		let off = i * 4
+		batch[batchLen] = (raw[off] as I64) | ((raw[off + 1] as I64) << 8) | ((raw[off + 2] as I64) << 16) | ((raw[off + 3] as I64) << 24)
+		batchLen += 1
+		if batchLen == 64 {
+			tiles.AppendSlice(batch[0..64])
+			batchLen = 0
+		}
+		i += 1
+	}
+	if batchLen > 0 {
+		tiles.AppendSlice(batch[0..batchLen])
+	}
+	.Ok(tiles)
+}
+
+fun DecodeTmxLayerData(dataNode: XmlNode, expectedLen: I64, ctx: String) -> List[I64] ! TilemapError {
+	let enc = dataNode.Attr("encoding") ?? ""
+	let comp = dataNode.Attr("compression") ?? ""
+	if enc == "" {
+		return DecodeTmxXmlTiles(dataNode, expectedLen, comp, ctx)
+	}
+	if enc == "csv" {
+		return DecodeTmxCsvTiles(dataNode, expectedLen, comp, ctx)
+	}
+	if enc == "base64" {
+		return DecodeTmxBase64Tiles(dataNode, expectedLen, comp, ctx)
+	}
+	.Err(TilemapError.BadMap("unsupported tilelayer encoding '" + enc + "' in " + ctx))
+}

@@ -1,0 +1,198 @@
+//! Streaming Tiled JSON `"objects"` array parser and layer-name back-patcher.
+
+fun ParseJsonObjectEntry(
+	var cur: JsonCursor,
+	limits: TilemapLimits,
+	layerName: String,
+	oi: I64,
+	outObjs: List[MapObject],
+	objsByName: Map[String, List[MapObject]],
+	ctx: String,
+	var firstErr: ?TilemapError,
+) -> Unit ! TilemapError {
+	try JsonEnterContainer(var cur)
+	cur.pos += 1
+	var id: I64 = 0
+	var name = ""
+	var typeStr = ""
+	var hasClass = false
+	var classStr = ""
+	var x = 0.0
+	var y = 0.0
+	var w = 0.0
+	var h = 0.0
+	var rot = 0.0
+	var gid: I64 = 0
+	var visible = true
+	var isPoint = false
+	var isEllipse = false
+	var props: Map[String, PropertyValue] = [:]
+	var seenMask: U64 = 0u64
+	var extraKeys: ?List[String] = .None
+
+	JsonSkipWs(var cur)
+	if cur.pos < cur.n && cur.bytes[cur.pos] == b'}' {
+		cur.pos += 1
+		JsonLeaveContainer(var cur)
+	} else {
+		for true {
+			let key = try JsonReadString(var cur)
+			try JsonExpectColon(var cur)
+			if key == "id" {
+				try JsonMarkKeyBit(var seenMask, 1u64, "id")
+				id = try JsonExpectIntField(var cur, "id", ctx)
+			} else if key == "name" {
+				try JsonMarkKeyBit(var seenMask, 2u64, "name")
+				name = try JsonExpectStrField(var cur, "name", ctx)
+			} else if key == "x" {
+				try JsonMarkKeyBit(var seenMask, 16u64, "x")
+				x = try JsonExpectNumField(var cur, "x", ctx)
+			} else if key == "y" {
+				try JsonMarkKeyBit(var seenMask, 32u64, "y")
+				y = try JsonExpectNumField(var cur, "y", ctx)
+			} else if key == "width" {
+				try JsonMarkKeyBit(var seenMask, 64u64, "width")
+				w = try JsonExpectNumField(var cur, "width", ctx)
+			} else if key == "height" {
+				try JsonMarkKeyBit(var seenMask, 128u64, "height")
+				h = try JsonExpectNumField(var cur, "height", ctx)
+			} else if key == "type" {
+				try JsonMarkKeyBit(var seenMask, 4u64, "type")
+				typeStr = try JsonExpectStrField(var cur, "type", ctx)
+			} else if key == "class" {
+				try JsonMarkKeyBit(var seenMask, 8u64, "class")
+				hasClass = true
+				classStr = try JsonExpectStrField(var cur, "class", ctx)
+			} else if key == "rotation" {
+				try JsonMarkKeyBit(var seenMask, 256u64, "rotation")
+				rot = try JsonExpectNumField(var cur, "rotation", ctx)
+			} else if key == "gid" {
+				try JsonMarkKeyBit(var seenMask, 512u64, "gid")
+				gid = try JsonExpectIntField(var cur, "gid", ctx)
+			} else if key == "visible" {
+				try JsonMarkKeyBit(var seenMask, 1024u64, "visible")
+				visible = try JsonExpectBoolField(var cur, "visible", ctx)
+			} else if key == "point" {
+				try JsonMarkKeyBit(var seenMask, 2048u64, "point")
+				isPoint = try JsonExpectBoolField(var cur, "point", ctx)
+			} else if key == "ellipse" {
+				try JsonMarkKeyBit(var seenMask, 4096u64, "ellipse")
+				isEllipse = try JsonExpectBoolField(var cur, "ellipse", ctx)
+			} else if key == "properties" {
+				try JsonMarkKeyBit(var seenMask, 8192u64, "properties")
+				props = try ParseJsonProperties(var cur, ctx + ".objects[" + oi.ToString() + "]")
+			} else {
+				try CheckExtraDupOpt(var extraKeys, key)
+				try JsonSkipValue(var cur)
+			}
+			if !(try JsonStepSep(var cur, b'}', "unterminated object entry", "expected ',' or '}' in object entry")) {
+				break
+			}
+		}
+	}
+
+	if outObjs.Len() >= limits.maxObjects {
+		if firstErr.IsNone() {
+			firstErr = .Some(TilemapError.LimitExceeded("object count exceeds maxObjects=" + limits.maxObjects.ToString()))
+		}
+		return .Ok(.())
+	}
+	if gid < 0 || gid > GID_MAX_U32 {
+		if firstErr.IsNone() {
+			firstErr = .Some(TilemapError.BadMap("object gid out of valid range in " + ctx + ".objects[" + oi.ToString() + "]"))
+		}
+		return .Ok(.())
+	}
+	let obj = MapObject{
+		id: id
+		name: name
+		className: if hasClass { classStr } else { typeStr }
+		layerName: layerName
+		x: x
+		y: y
+		width: w
+		height: h
+		rotation: rot
+		gid: gid
+		visible: visible
+		isPoint: isPoint
+		isEllipse: isEllipse
+		properties: props
+	}
+	outObjs.Push(obj)
+	RegisterNamedObject(objsByName, obj)
+	.Ok(.())
+}
+
+fun ParseJsonObjectsArray(
+	var cur: JsonCursor,
+	limits: TilemapLimits,
+	layerName: String,
+	outObjs: List[MapObject],
+	objsByName: Map[String, List[MapObject]],
+	ctx: String,
+) -> ?TilemapError ! TilemapError {
+	JsonSkipWs(var cur)
+	if cur.pos >= cur.n || cur.bytes[cur.pos] != b'[' {
+		try JsonSkipValue(var cur)
+		return .Ok(.Some(TilemapError.BadMap("expected JSON array for " + ctx + ".objects")))
+	}
+	try JsonEnterContainer(var cur)
+	cur.pos += 1
+	JsonSkipWs(var cur)
+	if cur.pos < cur.n && cur.bytes[cur.pos] == b']' {
+		cur.pos += 1
+		JsonLeaveContainer(var cur)
+		return .Ok(.None)
+	}
+	var firstErr: ?TilemapError = .None
+	var oi = 0
+	for true {
+		JsonSkipWs(var cur)
+		if cur.pos >= cur.n || cur.bytes[cur.pos] != b'{' {
+			try JsonSkipValue(var cur)
+			if firstErr.IsNone() {
+				firstErr = .Some(TilemapError.BadMap("expected JSON object for " + ctx + ".objects[" + oi.ToString() + "]"))
+			}
+		} else {
+			try ParseJsonObjectEntry(var cur, limits, layerName, oi, outObjs, objsByName, ctx, var firstErr)
+		}
+		oi += 1
+		if !(try JsonStepSep(var cur, b']', "unterminated objects array", "expected ',' or ']' in objects array")) {
+			return .Ok(firstErr)
+		}
+	}
+	.Ok(firstErr)
+}
+
+fun PatchObjectLayerNames(
+	outObjs: List[MapObject],
+	objsByName: Map[String, List[MapObject]],
+	objStart: I64,
+	objEnd: I64,
+	name: String,
+) {
+	if objEnd <= objStart || name.Len() == 0 || outObjs[objStart].layerName == name {
+		return
+	}
+	var oi = objStart
+	for oi < objEnd {
+		var o = outObjs[oi]
+		o.layerName = name
+		outObjs.Set(oi, o)
+		if o.name.Len() > 0 {
+			if let .Some(list) = objsByName.Get(o.name) {
+				var k = 0
+				for k < list.Len() {
+					if list[k].id == o.id && list[k].layerName != name {
+						var copy = list[k]
+						copy.layerName = name
+						list.Set(k, copy)
+					}
+					k += 1
+				}
+			}
+		}
+		oi += 1
+	}
+}

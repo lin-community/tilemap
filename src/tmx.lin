@@ -2,731 +2,170 @@
 //! and base64 (raw, zlib, gzip via `lin-community/gzip`) tile layers with strict
 //! decompression-bomb and nesting-depth guards.
 
-import core.math
-import gzip
-import std.strings
-
-struct XmlAttr {
-	name: String
-	value: String
-}
-
-struct XmlNode {
-	tag: String
-	attrs: List[XmlAttr]
-	text: String
-	children: List[XmlNode]
-}
-
-def XmlNode {
-	fun Attr(self, key: String) -> ?String {
-		var i = 0
-		for i < self.attrs.Len() {
-			if self.attrs[i].name == key {
-				return .Some(self.attrs[i].value)
-			}
-			i += 1
-		}
-		.None
+fun ParseTmxTileset(ch: XmlNode, solidGids: Map[I64, Bool], tilesets: List[TilesetRef]) -> Unit ! TilemapError {
+	let firstGid = try XmlReqInt(ch, "firstgid", "<tileset>")
+	if firstGid < 1 || firstGid > GID_MAX_U32 {
+		return .Err(TilemapError.BadMap("firstgid out of valid range in <tileset>"))
 	}
-}
-
-struct XmlCursor {
-	src: String
-	bytes: Slice[U8]
-	n: I64
-	pos: I64
-	maxDepth: I64
-}
-
-fun XmlIsWs(b: U8) -> Bool {
-	b == b' ' || b == b'\t' || b == b'\r' || b == b'\n'
-}
-
-fun XmlIsNameChar(b: U8) -> Bool {
-	(b >= b'a' && b <= b'z') || (b >= b'A' && b <= b'Z') || (b >= b'0' && b <= b'9') ||
-		b == b'_' || b == b'-' || b == b':' || b == b'.'
-}
-
-fun XmlSkipWs(var cur: XmlCursor) {
-	for cur.pos < cur.n && XmlIsWs(cur.bytes[cur.pos]) {
-		cur.pos += 1
-	}
-}
-
-fun XmlStartsWith(cur: XmlCursor, pat: String) -> Bool {
-	let plen = pat.Len()
-	if cur.n - cur.pos < plen {
-		return false
-	}
-	var i = 0
-	for i < plen {
-		if cur.bytes[cur.pos + i] != pat.ByteAt(i) {
-			return false
-		}
-		i += 1
-	}
-	true
-}
-
-fun AppendUtf8Codepoint(var sb: StringBuilder, cp: I64) -> Unit ! TilemapError {
-	if cp <= 0 || cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF) {
-		return .Err(TilemapError.BadMap("bad XML numeric character reference"))
-	}
-	if cp < 0x80 {
-		sb.AppendByte(cp as U8)
-	} else if cp < 0x800 {
-		sb.AppendByte((0xC0 | (cp >> 6)) as U8)
-		sb.AppendByte((0x80 | (cp & 0x3F)) as U8)
-	} else if cp < 0x10000 {
-		sb.AppendByte((0xE0 | (cp >> 12)) as U8)
-		sb.AppendByte((0x80 | ((cp >> 6) & 0x3F)) as U8)
-		sb.AppendByte((0x80 | (cp & 0x3F)) as U8)
-	} else {
-		sb.AppendByte((0xF0 | (cp >> 18)) as U8)
-		sb.AppendByte((0x80 | ((cp >> 12) & 0x3F)) as U8)
-		sb.AppendByte((0x80 | ((cp >> 6) & 0x3F)) as U8)
-		sb.AppendByte((0x80 | (cp & 0x3F)) as U8)
-	}
-	.Ok(.())
-}
-
-fun DecodeXmlEntities(raw: String) -> String ! TilemapError {
-	if raw.IndexOf("&") == .None {
-		return .Ok(raw)
-	}
-	let bytes = raw.Bytes()
-	let n = bytes.Len()
-	var sb = StringBuilder.WithCapacity(n)
-	var i = 0
-	for i < n {
-		if bytes[i] != b'&' {
-			sb.AppendByte(bytes[i])
-			i += 1
+	let tsName = ch.Attr("name") ?? ""
+	let tsSource = ch.Attr("source") ?? ""
+	let tw = try XmlOptInt(ch, "tilewidth", 0, "<tileset>")
+	let th = try XmlOptInt(ch, "tileheight", 0, "<tileset>")
+	let count = try XmlOptInt(ch, "tilecount", 0, "<tileset>")
+	let cols = try XmlOptInt(ch, "columns", 0, "<tileset>")
+	for tNode in ch.children {
+		if tNode.tag != "tile" {
 			continue
 		}
-		var semi = i + 1
-		for semi < n && bytes[semi] != b';' && semi - i <= 16 {
-			semi += 1
+		let tid = try XmlReqInt(tNode, "id", "<tile>")
+		if tid < 0 || tid > GID_MAX_U32 - firstGid {
+			return .Err(TilemapError.BadMap("tile id out of valid range in <tile>"))
 		}
-		if semi >= n || bytes[semi] != b';' {
-			return .Err(TilemapError.BadMap("bad XML: unterminated entity reference"))
+		let tProps = try ParseXmlProperties(tNode, "<tile>")
+		if HasTrueBoolProp(tProps, "solid") || HasTrueBoolProp(tProps, "collidable") {
+			solidGids.Set(firstGid + tid, true)
 		}
-		let ent = String.FromBytes(bytes[i + 1..semi])
-		if ent == "lt" {
-			sb.AppendByte(b'<')
-		} else if ent == "gt" {
-			sb.AppendByte(b'>')
-		} else if ent == "amp" {
-			sb.AppendByte(b'&')
-		} else if ent == "quot" {
-			sb.AppendByte(b'"')
-		} else if ent == "apos" {
-			sb.AppendByte(b'\'')
-		} else if ent.StartsWith("#x") || ent.StartsWith("#X") {
-			let hex = String.FromBytes(ent.Bytes()[2..ent.Len()])
-			if hex.Len() == 0 {
-				return .Err(TilemapError.BadMap("bad XML hex entity"))
-			}
-			var val: I64 = 0
-			for hi in 0..hex.Len() {
-				let c = hex.ByteAt(hi)
-				let d: I64 = if c >= b'0' && c <= b'9' {
-					(c - b'0') as I64
-				} else if c >= b'a' && c <= b'f' {
-					(c - b'a' + 10u8) as I64
-				} else if c >= b'A' && c <= b'F' {
-					(c - b'A' + 10u8) as I64
-				} else {
-					return .Err(TilemapError.BadMap("bad XML hex entity"))
-				}
-				if val > 0x10FFFF {
-					return .Err(TilemapError.BadMap("XML entity out of range"))
-				}
-				val = (val << 4) | d
-			}
-			try AppendUtf8Codepoint(var sb, val)
-		} else if ent.StartsWith("#") {
-			let dec = String.FromBytes(ent.Bytes()[1..ent.Len()])
-			if dec.Len() == 0 {
-				return .Err(TilemapError.BadMap("bad XML decimal entity"))
-			}
-			var val: I64 = 0
-			for di in 0..dec.Len() {
-				let c = dec.ByteAt(di)
-				if c < b'0' || c > b'9' {
-					return .Err(TilemapError.BadMap("bad XML decimal entity"))
-				}
-				if val > 0x10FFFF {
-					return .Err(TilemapError.BadMap("XML entity out of range"))
-				}
-				val = val * 10 + (c - b'0') as I64
-			}
-			try AppendUtf8Codepoint(var sb, val)
-		} else {
-			return .Err(TilemapError.BadMap("bad XML: unknown entity &" + ent + ";"))
-		}
-		i = semi + 1
 	}
-	.Ok(sb.Build())
-}
-
-fun XmlSkipMisc(var cur: XmlCursor) -> Unit ! TilemapError {
-	for true {
-		XmlSkipWs(var cur)
-		if XmlStartsWith(cur, "<!--") {
-			cur.pos += 4
-			var closed = false
-			for cur.n - cur.pos >= 3 {
-				if cur.bytes[cur.pos] == b'-' && cur.bytes[cur.pos + 1] == b'-' && cur.bytes[cur.pos + 2] == b'>' {
-					cur.pos += 3
-					closed = true
-					break
-				}
-				cur.pos += 1
-			}
-			if !closed {
-				return .Err(TilemapError.BadMap("bad XML: unterminated comment"))
-			}
-			continue
-		}
-		if XmlStartsWith(cur, "<?") {
-			cur.pos += 2
-			var closed = false
-			for cur.n - cur.pos >= 2 {
-				if cur.bytes[cur.pos] == b'?' && cur.bytes[cur.pos + 1] == b'>' {
-					cur.pos += 2
-					closed = true
-					break
-				}
-				cur.pos += 1
-			}
-			if !closed {
-				return .Err(TilemapError.BadMap("bad XML: unterminated processing instruction"))
-			}
-			continue
-		}
-		break
-	}
-	.Ok(.())
-}
-
-fun XmlReadName(var cur: XmlCursor) -> String ! TilemapError {
-	let start = cur.pos
-	for cur.pos < cur.n && XmlIsNameChar(cur.bytes[cur.pos]) {
-		cur.pos += 1
-	}
-	if cur.pos == start {
-		return .Err(TilemapError.BadMap("bad XML: expected element or attribute name"))
-	}
-	.Ok(String.FromBytes(cur.bytes[start..cur.pos]))
-}
-
-fun XmlParseElement(var cur: XmlCursor, depth: I64) -> XmlNode ! TilemapError {
-	if depth > cur.maxDepth {
-		return .Err(TilemapError.LimitExceeded("XML nesting depth exceeds limit=" + cur.maxDepth.ToString()))
-	}
-	if cur.pos >= cur.n || cur.bytes[cur.pos] != b'<' {
-		return .Err(TilemapError.BadMap("bad XML: expected '<'"))
-	}
-	cur.pos += 1
-	let tag = try XmlReadName(var cur)
-	let attrs: List[XmlAttr] = []
-	for true {
-		XmlSkipWs(var cur)
-		if cur.pos >= cur.n {
-			return .Err(TilemapError.BadMap("bad XML: unexpected EOF inside <" + tag + ">"))
-		}
-		if cur.bytes[cur.pos] == b'/' {
-			if cur.pos + 1 >= cur.n || cur.bytes[cur.pos + 1] != b'>' {
-				return .Err(TilemapError.BadMap("bad XML: malformed self-closing tag <" + tag + ">"))
-			}
-			cur.pos += 2
-			return .Ok(XmlNode{
-				tag: tag
-				attrs: attrs
-				text: ""
-				children: []
-			})
-		}
-		if cur.bytes[cur.pos] == b'>' {
-			cur.pos += 1
-			break
-		}
-		let attrName = try XmlReadName(var cur)
-		XmlSkipWs(var cur)
-		if cur.pos >= cur.n || cur.bytes[cur.pos] != b'=' {
-			return .Err(TilemapError.BadMap("bad XML: expected '=' after attribute '" + attrName + "'"))
-		}
-		cur.pos += 1
-		XmlSkipWs(var cur)
-		if cur.pos >= cur.n || (cur.bytes[cur.pos] != b'"' && cur.bytes[cur.pos] != b'\'') {
-			return .Err(TilemapError.BadMap("bad XML: expected quoted attribute value for '" + attrName + "'"))
-		}
-		let quote = cur.bytes[cur.pos]
-		cur.pos += 1
-		let vStart = cur.pos
-		for cur.pos < cur.n && cur.bytes[cur.pos] != quote {
-			cur.pos += 1
-		}
-		if cur.pos >= cur.n {
-			return .Err(TilemapError.BadMap("bad XML: unterminated attribute value for '" + attrName + "'"))
-		}
-		let rawVal = String.FromBytes(cur.bytes[vStart..cur.pos])
-		cur.pos += 1
-		let decodedVal = try DecodeXmlEntities(rawVal)
-		attrs.Push(XmlAttr{ name: attrName; value: decodedVal })
-	}
-
-	let children: List[XmlNode] = []
-	let textSb = StringBuilder.New()
-	for true {
-		let tStart = cur.pos
-		for cur.pos < cur.n && cur.bytes[cur.pos] != b'<' {
-			cur.pos += 1
-		}
-		if cur.pos > tStart {
-			let rawChunk = String.FromBytes(cur.bytes[tStart..cur.pos])
-			textSb.Append(try DecodeXmlEntities(rawChunk))
-		}
-		if cur.pos >= cur.n {
-			return .Err(TilemapError.BadMap("bad XML: unclosed tag <" + tag + ">"))
-		}
-		if XmlStartsWith(cur, "<!--") || XmlStartsWith(cur, "<?") {
-			try XmlSkipMisc(var cur)
-			continue
-		}
-		if XmlStartsWith(cur, "</") {
-			cur.pos += 2
-			let closeTag = try XmlReadName(var cur)
-			XmlSkipWs(var cur)
-			if cur.pos >= cur.n || cur.bytes[cur.pos] != b'>' {
-				return .Err(TilemapError.BadMap("bad XML: malformed closing tag </" + closeTag + ">"))
-			}
-			cur.pos += 1
-			if closeTag != tag {
-				return .Err(TilemapError.BadMap("bad XML: mismatched closing tag </" + closeTag + "> for <" + tag + ">"))
-			}
-			break
-		}
-		children.Push(try XmlParseElement(var cur, depth + 1))
-	}
-	.Ok(XmlNode{
-		tag: tag
-		attrs: attrs
-		text: textSb.Build()
-		children: children
+	tilesets.Push(TilesetRef{
+		firstGid: firstGid
+		name: tsName
+		source: tsSource
+		tileWidth: tw
+		tileHeight: th
+		tileCount: count
+		columns: cols
 	})
+	.Ok(.())
 }
 
-fun ParseXmlDoc(src: String, maxDepth: I64) -> XmlNode ! TilemapError {
-	var cur = XmlCursor{
-		src: src
-		bytes: src.Bytes()
-		n: src.Len()
-		pos: 0
-		maxDepth: maxDepth
+fun ParseTmxLayer(
+	ch: XmlNode,
+	width: I64,
+	height: I64,
+	tileCount: I64,
+	tileLayers: List[TileLayer],
+	layerNames: List[String],
+	layerData: List[List[I64]],
+	tileLayerIndex: Map[String, I64],
+	solidLayerIndices: List[I64],
+) -> Unit ! TilemapError {
+	let name = ch.Attr("name") ?? ""
+	let ctx = "<layer name='" + name + "'>"
+	let lw = try XmlOptInt(ch, "width", width, ctx)
+	let lh = try XmlOptInt(ch, "height", height, ctx)
+	if lw != width || lh != height {
+		return .Err(TilemapError.BadMap("layer dimensions do not match map dimensions in " + ctx))
 	}
-	try XmlSkipMisc(var cur)
-	let root = try XmlParseElement(var cur, 1)
-	try XmlSkipMisc(var cur)
-	if cur.pos < cur.n {
-		return .Err(TilemapError.BadMap("bad XML: trailing content after root element"))
-	}
-	.Ok(root)
-}
-
-fun ParseXmlI64(s: String, ctx: String) -> I64 ! TilemapError {
-	let t = s.Trim()
-	if t.Len() == 0 {
-		return .Err(TilemapError.BadMap("expected integer in " + ctx))
-	}
-	var i = 0
-	var neg = false
-	if t.ByteAt(0) == b'-' {
-		neg = true
-		i = 1
-	} else if t.ByteAt(0) == b'+' {
-		i = 1
-	}
-	if i >= t.Len() {
-		return .Err(TilemapError.BadMap("invalid integer '" + t + "' in " + ctx))
-	}
-	var acc: I64 = 0
-	for i < t.Len() {
-		let b = t.ByteAt(i)
-		if b < b'0' || b > b'9' {
-			return .Err(TilemapError.BadMap("invalid integer '" + t + "' in " + ctx))
-		}
-		let d = (b - b'0') as I64
-		if acc > (9223372036854775807 - d) / 10 {
-			return .Err(TilemapError.BadMap("integer overflow in " + ctx))
-		}
-		acc = acc * 10 + d
-		i += 1
-	}
-	if neg { .Ok(-acc) } else { .Ok(acc) }
-}
-
-fun ParseXmlF64(s: String, ctx: String) -> F64 ! TilemapError {
-	let t = s.Trim()
-	let n = t.Len()
-	if n == 0 {
-		return .Err(TilemapError.BadMap("invalid float '' in " + ctx))
-	}
-	var i = 0
-	var neg = false
-	if t.ByteAt(0) == b'-' {
-		neg = true
-		i = 1
-	} else if t.ByteAt(0) == b'+' {
-		i = 1
-	}
-	var intPart: F64 = 0.0
-	var digits: I64 = 0
-	for i < n && t.ByteAt(i) >= b'0' && t.ByteAt(i) <= b'9' {
-		intPart = intPart * 10.0 + (t.ByteAt(i) - b'0') as F64
-		digits += 1
-		i += 1
-	}
-	var fracPart: F64 = 0.0
-	var fracScale: F64 = 1.0
-	if i < n && t.ByteAt(i) == b'.' {
-		i += 1
-		for i < n && t.ByteAt(i) >= b'0' && t.ByteAt(i) <= b'9' {
-			fracPart = fracPart * 10.0 + (t.ByteAt(i) - b'0') as F64
-			fracScale = fracScale * 10.0
-			digits += 1
-			i += 1
-		}
-	}
-	if digits == 0 {
-		return .Err(TilemapError.BadMap("invalid float '" + t + "' in " + ctx))
-	}
-	var val = intPart + fracPart / fracScale
-	if i < n && (t.ByteAt(i) == b'e' || t.ByteAt(i) == b'E') {
-		i += 1
-		var expNeg = false
-		if i < n && t.ByteAt(i) == b'-' {
-			expNeg = true
-			i += 1
-		} else if i < n && t.ByteAt(i) == b'+' {
-			i += 1
-		}
-		var expDigits: I64 = 0
-		var expVal: I64 = 0
-		for i < n && t.ByteAt(i) >= b'0' && t.ByteAt(i) <= b'9' {
-			if expVal < 10000 {
-				expVal = expVal * 10 + (t.ByteAt(i) - b'0') as I64
-			}
-			expDigits += 1
-			i += 1
-		}
-		if expDigits == 0 {
-			return .Err(TilemapError.BadMap("invalid float exponent '" + t + "' in " + ctx))
-		}
-		if expVal > 308 {
-			return .Err(TilemapError.BadMap("float exponent out of range in " + ctx))
-		}
-		var pow = 1.0
-		var ei: I64 = 0
-		for ei < expVal {
-			pow = pow * 10.0
-			ei += 1
-		}
-		if expNeg {
-			val = val / pow
-		} else {
-			val = val * pow
-		}
-	}
-	if i != n || !math.IsFinite(val) {
-		return .Err(TilemapError.BadMap("invalid float '" + t + "' in " + ctx))
-	}
-	if neg { .Ok(-val) } else { .Ok(val) }
-}
-
-fun XmlReqInt(node: XmlNode, key: String, ctx: String) -> I64 ! TilemapError {
-	match node.Attr(key) {
-		.Some(v) => ParseXmlI64(v, ctx + "@" + key)
-		.None => .Err(TilemapError.BadMap("missing attribute '" + key + "' in " + ctx))
-	}
-}
-
-fun XmlOptInt(node: XmlNode, key: String, defVal: I64, ctx: String) -> I64 ! TilemapError {
-	match node.Attr(key) {
-		.Some(v) => ParseXmlI64(v, ctx + "@" + key)
-		.None => .Ok(defVal)
-	}
-}
-
-fun XmlOptF64(node: XmlNode, key: String, defVal: F64, ctx: String) -> F64 ! TilemapError {
-	match node.Attr(key) {
-		.Some(v) => ParseXmlF64(v, ctx + "@" + key)
-		.None => .Ok(defVal)
-	}
-}
-
-fun ParseXmlProperties(node: XmlNode, ctx: String) -> Map[String, PropertyValue] ! TilemapError {
-	let out: Map[String, PropertyValue] = [:]
-	for ch in node.children {
-		if ch.tag != "properties" {
-			continue
-		}
-		for p in ch.children {
-			if p.tag != "property" {
-				continue
-			}
-			let name = p.Attr("name") ?? ""
-			if name.Len() == 0 {
-				return .Err(TilemapError.BadMap("property missing 'name' in " + ctx))
-			}
-			let pType = p.Attr("type") ?? "string"
-			let rawVal = match p.Attr("value") {
-				.Some(v) => v
-				.None => p.text
-			}
-			let pv: PropertyValue = if pType == "bool" {
-				if rawVal == "true" || rawVal == "1" {
-					PropertyValue.BoolVal(true)
-				} else if rawVal == "false" || rawVal == "0" {
-					PropertyValue.BoolVal(false)
-				} else {
-					return .Err(TilemapError.BadMap("invalid bool property '" + name + "' in " + ctx))
-				}
-			} else if pType == "int" {
-				PropertyValue.IntVal(try ParseXmlI64(rawVal, ctx + ".property[" + name + "]"))
-			} else if pType == "float" {
-				PropertyValue.FloatVal(try ParseXmlF64(rawVal, ctx + ".property[" + name + "]"))
-			} else {
-				PropertyValue.StrVal(rawVal)
-			}
-			out.Set(name, pv)
-		}
-	}
-	.Ok(out)
-}
-
-const B64_DECODE_LUT: Array[I8, 128] = [
-	-1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8,
-	-1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8,
-	-1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, 62i8, -1i8, -1i8, -1i8, 63i8,
-	52i8, 53i8, 54i8, 55i8, 56i8, 57i8, 58i8, 59i8, 60i8, 61i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8,
-	-1i8, 0i8, 1i8, 2i8, 3i8, 4i8, 5i8, 6i8, 7i8, 8i8, 9i8, 10i8, 11i8, 12i8, 13i8, 14i8, 15i8,
-	16i8, 17i8, 18i8, 19i8, 20i8, 21i8, 22i8, 23i8, 24i8, 25i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8,
-	26i8, 27i8, 28i8, 29i8, 30i8, 31i8, 32i8, 33i8, 34i8, 35i8, 36i8, 37i8, 38i8, 39i8, 40i8, 41i8,
-	42i8, 43i8, 44i8, 45i8, 46i8, 47i8, 48i8, 49i8, 50i8, 51i8, -1i8, -1i8, -1i8, -1i8, -1i8,
-]
-
-@Inline
-@NoGC
-fun Base64Val(b: U8) -> I64 {
-	if b >= 128u8 {
-		return -1
-	}
-	B64_DECODE_LUT[b as I64] as I64
-}
-
-fun DecodeBase64Strict(src: String) -> List[U8] ! TilemapError {
-	let bytes = src.Bytes()
-	let n = bytes.Len()
-	let out = List[U8].WithCapacity(n / 4 * 3 + 3)
-	var i = 0
-	var padDone = false
-	for true {
-		for i < n && XmlIsWs(bytes[i]) {
-			i += 1
-		}
-		if i >= n {
+	let visRaw = try XmlOptInt(ch, "visible", 1, ctx)
+	let opacity = try XmlOptF64(ch, "opacity", 1.0, ctx)
+	let offsetX = try XmlOptInt(ch, "offsetx", 0, ctx)
+	let offsetY = try XmlOptInt(ch, "offsety", 0, ctx)
+	let props = try ParseXmlProperties(ch, ctx)
+	var dataOpt: ?XmlNode = .None
+	for sub in ch.children {
+		if sub.tag == "data" {
+			dataOpt = .Some(sub)
 			break
 		}
-		if padDone {
-			return .Err(TilemapError.BadMap("bad base64 layer data: invalid padding"))
-		}
-		let c0 = bytes[i]
-		i += 1
-		for i < n && XmlIsWs(bytes[i]) {
-			i += 1
-		}
-		if i >= n {
-			return .Err(TilemapError.BadMap("bad base64 layer data: length not a multiple of 4"))
-		}
-		let c1 = bytes[i]
-		i += 1
-		for i < n && XmlIsWs(bytes[i]) {
-			i += 1
-		}
-		if i >= n {
-			return .Err(TilemapError.BadMap("bad base64 layer data: length not a multiple of 4"))
-		}
-		let c2 = bytes[i]
-		i += 1
-		for i < n && XmlIsWs(bytes[i]) {
-			i += 1
-		}
-		if i >= n {
-			return .Err(TilemapError.BadMap("bad base64 layer data: length not a multiple of 4"))
-		}
-		let c3 = bytes[i]
-		i += 1
-
-		let v0 = Base64Val(c0)
-		let v1 = Base64Val(c1)
-		if v0 < 0 || v1 < 0 {
-			return .Err(TilemapError.BadMap("bad base64 layer data: invalid character"))
-		}
-		out.Push(((v0 << 2) | (v1 >> 4)) as U8)
-		if c2 == b'=' {
-			if c3 != b'=' {
-				return .Err(TilemapError.BadMap("bad base64 layer data: invalid padding"))
-			}
-			padDone = true
-			continue
-		}
-		let v2 = Base64Val(c2)
-		if v2 < 0 {
-			return .Err(TilemapError.BadMap("bad base64 layer data: invalid character"))
-		}
-		out.Push((((v1 & 0x0F) << 4) | (v2 >> 2)) as U8)
-		if c3 == b'=' {
-			padDone = true
-			continue
-		}
-		let v3 = Base64Val(c3)
-		if v3 < 0 {
-			return .Err(TilemapError.BadMap("bad base64 layer data: invalid character"))
-		}
-		out.Push((((v2 & 0x03) << 6) | v3) as U8)
 	}
-	.Ok(out)
+	let dataNode = match dataOpt {
+		.Some(d) => d
+		.None => return .Err(TilemapError.BadMap("missing <data> in " + ctx))
+	}
+	let tiles = try DecodeTmxLayerData(dataNode, tileCount, ctx)
+	let isSolid = IsSolidLayerName(name) || HasTrueBoolProp(props, "solid") || HasTrueBoolProp(props, "collidable")
+	let idx = tileLayers.Len()
+	if name.Len() > 0 && !tileLayerIndex.Has(name) {
+		tileLayerIndex.Set(name, idx)
+	}
+	if isSolid {
+		solidLayerIndices.Push(idx)
+	}
+	layerNames.Push(name)
+	layerData.Push(tiles)
+	tileLayers.Push(TileLayer{
+		name: name
+		width: width
+		height: height
+		visible: visRaw != 0
+		opacity: opacity
+		offsetX: offsetX
+		offsetY: offsetY
+		isSolid: isSolid
+		data: tiles
+		properties: props
+	})
+	.Ok(.())
 }
 
-fun DecodeTmxLayerData(dataNode: XmlNode, expectedLen: I64, ctx: String) -> List[I64] ! TilemapError {
-	let enc = dataNode.Attr("encoding") ?? ""
-	let comp = dataNode.Attr("compression") ?? ""
-	if enc == "" {
-		if comp != "" {
-			return .Err(TilemapError.BadMap("compression requires base64 encoding in " + ctx))
-		}
-		let tiles = List[I64].WithCapacity(expectedLen)
-		for ch in dataNode.children {
-			if ch.tag != "tile" {
-				continue
-			}
-			if tiles.Len() >= expectedLen {
-				return .Err(TilemapError.BadMap("XML tile count exceeds expected " + expectedLen.ToString() + " in " + ctx))
-			}
-			let gid = try XmlOptInt(ch, "gid", 0, ctx + ".tile")
-			if gid < 0 || gid > GID_MAX_U32 {
-				return .Err(TilemapError.BadMap("invalid tile gid in " + ctx))
-			}
-			tiles.Push(gid)
-		}
-		if tiles.Len() != expectedLen {
-			return .Err(TilemapError.BadMap("XML tile count " + tiles.Len().ToString() + " != expected " + expectedLen.ToString() + " in " + ctx))
-		}
-		return .Ok(tiles)
+fun ParseTmxObjectNode(
+	oNode: XmlNode,
+	layerName: String,
+	limits: TilemapLimits,
+	objects: List[MapObject],
+	objectsByName: Map[String, List[MapObject]],
+) -> Unit ! TilemapError {
+	if objects.Len() >= limits.maxObjects {
+		return .Err(TilemapError.LimitExceeded("object count exceeds maxObjects=" + limits.maxObjects.ToString()))
 	}
-	if enc == "csv" {
-		if comp != "" {
-			return .Err(TilemapError.BadMap("compression not supported for CSV encoding in " + ctx))
-		}
-		let tiles = List[I64].WithCapacity(expectedLen)
-		let bytes = dataNode.text.Bytes()
-		let n = bytes.Len()
-		var p = 0
-		for p < n {
-			for p < n && (XmlIsWs(bytes[p]) || bytes[p] == b',') {
-				p += 1
-			}
-			if p >= n {
-				break
-			}
-			if tiles.Len() >= expectedLen {
-				return .Err(TilemapError.BadMap("CSV tile count exceeds expected " + expectedLen.ToString() + " in " + ctx))
-			}
-			if bytes[p] == b'-' {
-				return .Err(TilemapError.BadMap("invalid CSV tile gid in " + ctx))
-			}
-			if bytes[p] == b'+' {
-				p += 1
-			}
-			if p >= n || bytes[p] < b'0' || bytes[p] > b'9' {
-				return .Err(TilemapError.BadMap("invalid CSV tile gid in " + ctx))
-			}
-			var gid: I64 = 0
-			for p < n && bytes[p] >= b'0' && bytes[p] <= b'9' {
-				gid = gid * 10 + (bytes[p] - b'0') as I64
-				if gid > GID_MAX_U32 {
-					return .Err(TilemapError.BadMap("invalid CSV tile gid in " + ctx))
-				}
-				p += 1
-			}
-			for p < n && XmlIsWs(bytes[p]) {
-				p += 1
-			}
-			if p < n && bytes[p] != b',' {
-				return .Err(TilemapError.BadMap("invalid CSV tile gid in " + ctx))
-			}
-			if p < n && bytes[p] == b',' {
-				p += 1
-			}
-			tiles.Push(gid)
-		}
-		if tiles.Len() != expectedLen {
-			return .Err(TilemapError.BadMap("CSV tile count " + tiles.Len().ToString() + " != expected " + expectedLen.ToString() + " in " + ctx))
-		}
-		return .Ok(tiles)
+	let oCtx = "<object>"
+	let id = try XmlOptInt(oNode, "id", 0, oCtx)
+	let oName = oNode.Attr("name") ?? ""
+	let className = oNode.Attr("class") ?? oNode.Attr("type") ?? ""
+	let x = try XmlOptF64(oNode, "x", 0.0, oCtx)
+	let y = try XmlOptF64(oNode, "y", 0.0, oCtx)
+	let w = try XmlOptF64(oNode, "width", 0.0, oCtx)
+	let h = try XmlOptF64(oNode, "height", 0.0, oCtx)
+	let rot = try XmlOptF64(oNode, "rotation", 0.0, oCtx)
+	let gid = try XmlOptInt(oNode, "gid", 0, oCtx)
+	if gid < 0 || gid > GID_MAX_U32 {
+		return .Err(TilemapError.BadMap("object gid out of valid range in <object>"))
 	}
-	if enc == "base64" {
-		if expectedLen > 9223372036854775807 / 4 {
-			return .Err(TilemapError.LimitExceeded("layer byte size overflows I64 in " + ctx))
+	let visRaw = try XmlOptInt(oNode, "visible", 1, oCtx)
+	var isPoint = false
+	var isEllipse = false
+	for sub in oNode.children {
+		if sub.tag == "point" {
+			isPoint = true
+		} else if sub.tag == "ellipse" {
+			isEllipse = true
 		}
-		let expectedBytes = expectedLen * 4
-		let decoded = try DecodeBase64Strict(dataNode.text)
-		let rawBytes = if comp == "" {
-			decoded
-		} else if comp == "zlib" {
-			match gzip.ZlibDecompressChecked(decoded, expectedBytes) {
-				.Ok(b) => b
-				.Err(e) => {
-					let msg = e.ToString()
-					if msg.Contains("limit") || msg.Contains("exceed") {
-						return .Err(TilemapError.LimitExceeded("zlib layer exceeds expected size in " + ctx + ": " + msg))
-					}
-					return .Err(TilemapError.BadMap("zlib decompression failed in " + ctx + ": " + msg))
-				}
-			}
-		} else if comp == "gzip" {
-			match gzip.GzipDecompressChecked(decoded, expectedBytes) {
-				.Ok(b) => b
-				.Err(e) => {
-					let msg = e.ToString()
-					if msg.Contains("limit") || msg.Contains("exceed") {
-						return .Err(TilemapError.LimitExceeded("gzip layer exceeds expected size in " + ctx + ": " + msg))
-					}
-					return .Err(TilemapError.BadMap("gzip decompression failed in " + ctx + ": " + msg))
-				}
-			}
-		} else {
-			return .Err(TilemapError.BadMap("unsupported tile layer compression '" + comp + "' in " + ctx))
-		}
-		if rawBytes.Len() != expectedBytes {
-			return .Err(TilemapError.BadMap("decoded layer byte length " + rawBytes.Len().ToString() + " != expected " +
-				expectedBytes.ToString() + " in " + ctx))
-		}
-		let tiles = List[I64].WithCapacity(expectedLen)
-		var i = 0
-		for i < expectedLen {
-			let off = i * 4
-			let gid = (rawBytes[off] as I64) | ((rawBytes[off + 1] as I64) << 8) |
-				((rawBytes[off + 2] as I64) << 16) | ((rawBytes[off + 3] as I64) << 24)
-			tiles.Push(gid)
-			i += 1
-		}
-		return .Ok(tiles)
 	}
-	.Err(TilemapError.BadMap("unsupported tilelayer encoding '" + enc + "' in " + ctx))
+	let oProps = try ParseXmlProperties(oNode, oCtx)
+	let obj = MapObject{
+		id: id
+		name: oName
+		className: className
+		layerName: layerName
+		x: x
+		y: y
+		width: w
+		height: h
+		rotation: rot
+		gid: gid
+		visible: visRaw != 0
+		isPoint: isPoint
+		isEllipse: isEllipse
+		properties: oProps
+	}
+	objects.Push(obj)
+	RegisterNamedObject(objectsByName, obj)
+	.Ok(.())
+}
+
+fun ParseTmxObjectGroup(
+	ch: XmlNode,
+	limits: TilemapLimits,
+	objects: List[MapObject],
+	objectsByName: Map[String, List[MapObject]],
+) -> Unit ! TilemapError {
+	let layerName = ch.Attr("name") ?? ""
+	for oNode in ch.children {
+		if oNode.tag == "object" {
+			try ParseTmxObjectNode(oNode, layerName, limits, objects, objectsByName)
+		}
+	}
+	.Ok(.())
 }
 
 /// Parses an orthogonal Tiled `.tmx` XML map enforcing `limits`.
@@ -789,154 +228,42 @@ pub fun ParseTileMapTmx(src: String, limits: TilemapLimits) -> TileMap ! Tilemap
 
 	for ch in root.children {
 		if ch.tag == "tileset" {
-			let firstGid = try XmlReqInt(ch, "firstgid", "<tileset>")
-			if firstGid < 1 || firstGid > GID_MAX_U32 {
-				return .Err(TilemapError.BadMap("firstgid out of valid range in <tileset>"))
-			}
-			let tsName = ch.Attr("name") ?? ""
-			let tsSource = ch.Attr("source") ?? ""
-			let tw = try XmlOptInt(ch, "tilewidth", 0, "<tileset>")
-			let th = try XmlOptInt(ch, "tileheight", 0, "<tileset>")
-			let count = try XmlOptInt(ch, "tilecount", 0, "<tileset>")
-			let cols = try XmlOptInt(ch, "columns", 0, "<tileset>")
-			for tNode in ch.children {
-				if tNode.tag == "tile" {
-					let tid = try XmlReqInt(tNode, "id", "<tile>")
-					if tid < 0 || tid > GID_MAX_U32 - firstGid {
-						return .Err(TilemapError.BadMap("tile id out of valid range in <tile>"))
-					}
-					let tProps = try ParseXmlProperties(tNode, "<tile>")
-					if HasTrueBoolProp(tProps, "solid") || HasTrueBoolProp(tProps, "collidable") {
-						solidGids.Set(firstGid + tid, true)
-					}
-				}
-			}
-			tilesets.Push(TilesetRef{
-				firstGid: firstGid
-				name: tsName
-				source: tsSource
-				tileWidth: tw
-				tileHeight: th
-				tileCount: count
-				columns: cols
-			})
+			try ParseTmxTileset(ch, solidGids, tilesets)
 		} else if ch.tag == "layer" {
 			layerCount += 1
 			if layerCount > limits.maxLayers {
 				return .Err(TilemapError.LimitExceeded("layer count exceeds maxLayers=" + limits.maxLayers.ToString()))
 			}
-			let name = ch.Attr("name") ?? ""
-			let ctx = "<layer name='" + name + "'>"
-			let lw = try XmlOptInt(ch, "width", width, ctx)
-			let lh = try XmlOptInt(ch, "height", height, ctx)
-			if lw != width || lh != height {
-				return .Err(TilemapError.BadMap("layer dimensions do not match map dimensions in " + ctx))
-			}
-			let visRaw = try XmlOptInt(ch, "visible", 1, ctx)
-			let visible = visRaw != 0
-			let opacity = try XmlOptF64(ch, "opacity", 1.0, ctx)
-			let offsetX = try XmlOptInt(ch, "offsetx", 0, ctx)
-			let offsetY = try XmlOptInt(ch, "offsety", 0, ctx)
-			let props = try ParseXmlProperties(ch, ctx)
-			var dataOpt: ?XmlNode = .None
-			for sub in ch.children {
-				if sub.tag == "data" {
-					dataOpt = .Some(sub)
-					break
-				}
-			}
-			let dataNode = match dataOpt {
-				.Some(d) => d
-				.None => return .Err(TilemapError.BadMap("missing <data> in " + ctx))
-			}
-			let tiles = try DecodeTmxLayerData(dataNode, tileCount, ctx)
-			let isSolid = IsSolidLayerName(name) || HasTrueBoolProp(props, "solid") ||
-				HasTrueBoolProp(props, "collidable")
-			let idx = tileLayers.Len()
-			if name.Len() > 0 && !tileLayerIndex.Has(name) {
-				tileLayerIndex.Set(name, idx)
-			}
-			if isSolid {
-				solidLayerIndices.Push(idx)
-			}
-			layerNames.Push(name)
-			layerData.Push(tiles)
-			tileLayers.Push(TileLayer{
-				name: name
-				width: width
-				height: height
-				visible: visible
-				opacity: opacity
-				offsetX: offsetX
-				offsetY: offsetY
-				isSolid: isSolid
-				data: tiles
-				properties: props
-			})
+			try ParseTmxLayer(
+				ch,
+				width,
+				height,
+				tileCount,
+				tileLayers,
+				layerNames,
+				layerData,
+				tileLayerIndex,
+				solidLayerIndices,
+			)
 		} else if ch.tag == "objectgroup" {
 			layerCount += 1
 			if layerCount > limits.maxLayers {
 				return .Err(TilemapError.LimitExceeded("layer count exceeds maxLayers=" + limits.maxLayers.ToString()))
 			}
-			let layerName = ch.Attr("name") ?? ""
-			for oNode in ch.children {
-				if oNode.tag != "object" {
-					continue
-				}
-				if objects.Len() >= limits.maxObjects {
-					return .Err(TilemapError.LimitExceeded("object count exceeds maxObjects=" + limits.maxObjects.ToString()))
-				}
-				let oCtx = "<object>"
-				let id = try XmlOptInt(oNode, "id", 0, oCtx)
-				let oName = oNode.Attr("name") ?? ""
-				let className = oNode.Attr("class") ?? oNode.Attr("type") ?? ""
-				let x = try XmlOptF64(oNode, "x", 0.0, oCtx)
-				let y = try XmlOptF64(oNode, "y", 0.0, oCtx)
-				let w = try XmlOptF64(oNode, "width", 0.0, oCtx)
-				let h = try XmlOptF64(oNode, "height", 0.0, oCtx)
-				let rot = try XmlOptF64(oNode, "rotation", 0.0, oCtx)
-				let gid = try XmlOptInt(oNode, "gid", 0, oCtx)
-				if gid < 0 || gid > GID_MAX_U32 {
-					return .Err(TilemapError.BadMap("object gid out of valid range in <object>"))
-				}
-				let visRaw = try XmlOptInt(oNode, "visible", 1, oCtx)
-				var isPoint = false
-				var isEllipse = false
-				for sub in oNode.children {
-					if sub.tag == "point" {
-						isPoint = true
-					} else if sub.tag == "ellipse" {
-						isEllipse = true
-					}
-				}
-				let oProps = try ParseXmlProperties(oNode, oCtx)
-				let obj = MapObject{
-					id: id
-					name: oName
-					className: className
-					layerName: layerName
-					x: x
-					y: y
-					width: w
-					height: h
-					rotation: rot
-					gid: gid
-					visible: visRaw != 0
-					isPoint: isPoint
-					isEllipse: isEllipse
-					properties: oProps
-				}
-				objects.Push(obj)
-				if oName.Len() > 0 {
-					match objectsByName.Get(oName) {
-						.Some(list) => list.Push(obj)
-						.None => objectsByName.Set(oName, [obj])
-					}
-				}
-			}
+			try ParseTmxObjectGroup(ch, limits, objects, objectsByName)
 		}
 	}
 
+	let firstLayerName = if layerNames.Len() > 0 {
+		layerNames[0]
+	} else {
+		""
+	}
+	let firstLayerData: List[I64] = if layerData.Len() > 0 {
+		layerData[0]
+	} else {
+		[]
+	}
 	.Ok(TileMap{
 		width: width
 		height: height
@@ -947,6 +274,8 @@ pub fun ParseTileMapTmx(src: String, limits: TilemapLimits) -> TileMap ! Tilemap
 		invTileH: 1.0 / tileHeight as F64
 		pow2TileW: IsPowerOfTwoI64(tileWidth)
 		pow2TileH: IsPowerOfTwoI64(tileHeight)
+		firstLayerName: firstLayerName
+		firstLayerData: firstLayerData
 		tileLayers: tileLayers
 		layerNames: layerNames
 		layerData: layerData
